@@ -2,21 +2,21 @@
 
 ## Release Checklist
 
-Use this as the deployment checklist for the `1.3.0b3` Python beta, the
-corresponding `1.3.0-beta.3` Rust beta, documentation, and release artifacts.
+Use this as the deployment checklist for the `1.3.0` Python release, the
+corresponding `1.3.0` Rust release, documentation, and release artifacts.
 
 ### 1. Prepare And Review The Release Branch
 
-The release changes are prepared and reviewed on `implement/cpu-only`, and the
-beta is tagged there. `main` keeps 1.2.1 (and its published documentation)
-until the final 1.3.0, when `implement/cpu-only` is squash-merged into `main`.
-Confirm that the versions remain:
+The release changes are prepared and reviewed on `implement/cpu-only`, where
+the betas were tagged. For the final 1.3.0, a PR squash-merges
+`implement/cpu-only` into `main`, and the release tag goes on `main`. Confirm
+that the versions are:
 
-* `version = "1.3.0-beta.3"` in `Cargo.toml`
-* `version = "1.3.0b3"` in `pyproject.toml`
+* `version = "1.3.0"` in `Cargo.toml`
+* `version = "1.3.0"` in `pyproject.toml`
 
 Also confirm that `CHANGELOG.md`, README files, and documentation describe the
-beta accurately. Do not use the Python spelling in `Cargo.toml` or the Rust
+release accurately. Do not use the Python spelling in `Cargo.toml` or the Rust
 SemVer spelling in `pyproject.toml`.
 
 ### 2. Preflight
@@ -29,7 +29,7 @@ rg -n "cmk" --glob '!doc/build/**' --glob '!docs/**' .
 Update:
 
 * `CHANGELOG.md`: in the release-preparation commit, before tagging, rename
-  `## [Unreleased]` to `## [1.3.0b3] - YYYY-MM-DD` with the actual release
+  `## [Unreleased]` to `## [1.3.0] - YYYY-MM-DD` with the actual release
   date. Do not commit a placeholder date.
 
 Review:
@@ -174,17 +174,17 @@ git status
 git diff --check
 git add Cargo.toml Cargo.lock pyproject.toml CHANGELOG.md README.md README-rust.md doc src bed_reader tests .github useful.md
 test ! -d docs || git add docs
-git commit -m "Prepare bed-reader 1.3.0 beta 3"
+git commit -m "Prepare bed-reader 1.3.0"
 git push origin implement/cpu-only
-gh workflow run ci.yml --ref implement/cpu-only
+gh pr create --base main --head implement/cpu-only
 ```
 
-Wait for the manually dispatched CI run to finish. The `wheels-all` artifact
+Wait for the PR's CI run to finish. The `wheels-all` artifact
 should contain:
 
 * 30 wheels: Python 3.11 through 3.15 for macOS x86_64, macOS aarch64,
   Linux x86_64, Linux aarch64, Windows x64, and Windows ARM64.
-* 1 source distribution: `bed_reader-1.3.0b3.tar.gz`.
+* 1 source distribution: `bed_reader-1.3.0.tar.gz`.
 
 If the GitHub Actions UI does not show the artifact list, download the merged artifact with `gh`:
 
@@ -212,7 +212,7 @@ find wheels -type f | sort
 Check the artifacts before upload:
 
 ```bash
-uvx twine check --strict wheels/bed_reader-1.3.0b3*
+uvx twine check --strict wheels/bed_reader-1.3.0*
 ```
 
 Use the actual version number. Look for expected Python versions, platforms, and file names:
@@ -224,31 +224,30 @@ Use the actual version number. Look for expected Python versions, platforms, and
 * `manylinux_2_17_aarch64.manylinux2014_aarch64`
 * `win_amd64`
 * `win_arm64`
-* `bed_reader-1.3.0b3.tar.gz`
+* `bed_reader-1.3.0.tar.gz`
 
 The workflows do not upload to TestPyPI. Do not run a separate `twine upload`:
 the release workflow publishes the qualified files directly to PyPI.
 
-### 9. Tag The Beta
+### 9. Merge And Tag The Release
 
-After review and CI succeed, tag `implement/cpu-only`; do not merge the beta into
-`main`, because `docs.yml` deploys the documentation site from `main`.
-`release.yml` runs on any `v*` tag, whatever the branch. Confirm that the exact
-commit has the beta versions and dated release notes, then create the
+After review and CI succeed, squash-merge the PR into `main`. Merging deploys the
+documentation site from `main` (`docs.yml`). Confirm that the exact `main`
+commit has the release versions and dated release notes, then create the
 Python-version tag expected by `release.yml`:
 
 ```bash
 git status
-git switch implement/cpu-only
+git switch main
 git pull
 git show --stat
-git tag -a v1.3.0b3 -m "v1.3.0b3"
-git push origin v1.3.0b3
+git tag -a v1.3.0 -m "v1.3.0"
+git push origin v1.3.0
 ```
 
-Pushing `v1.3.0b3` starts `.github/workflows/release.yml`. Its first job verifies
-that the tag is `v1.3.0b3`, the Python version is `1.3.0b3`, and the Rust
-version normalizes from `1.3.0-beta.3`. It then calls the complete CI workflow,
+Pushing `v1.3.0` starts `.github/workflows/release.yml`. Its first job verifies
+that the tag is `v1.3.0` and that the Python and Rust versions are both
+`1.3.0`. It then calls the complete CI workflow,
 including wheel and source-distribution builds and installed-artifact tests.
 
 The release workflow does not create a GitHub Release.
@@ -266,7 +265,7 @@ There is no manual GPU qualification: this release and its wheels are CPU-only.
 ### 11. Publish The Rust Crate Manually
 
 No GitHub Actions workflow publishes to crates.io. From the exact tagged commit,
-inspect the dry run again and then publish `1.3.0-beta.3` manually:
+inspect the dry run again and then publish `1.3.0` manually:
 
 ```bash
 rm -rf target/package
@@ -278,7 +277,7 @@ Rust dependency smoke test:
 
 ```bash
 # In a small outside Rust project, such as InstallTestRust:
-cargo add bed-reader@1.3.0-beta.3
+cargo add bed-reader@1.3.0
 cargo run
 ```
 
@@ -287,10 +286,10 @@ cargo run
 ```bash
 uv venv --python 3.15 /tmp/bed-reader-pypi
 source /tmp/bed-reader-pypi/bin/activate
-uv pip install bed-reader==1.3.0b3
+uv pip install bed-reader==1.3.0
 cd /tmp
 python -c "import bed_reader; from bed_reader import open_bed; print(bed_reader.__file__); print(open_bed)"
-uv pip install "bed-reader[samples]==1.3.0b3"
+uv pip install "bed-reader[samples]==1.3.0"
 python -c "from bed_reader import sample_file; print(sample_file('small.bed'))"
 deactivate
 ```
