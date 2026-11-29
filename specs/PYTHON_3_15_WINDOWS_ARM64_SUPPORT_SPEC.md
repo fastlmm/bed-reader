@@ -2,7 +2,8 @@
 
 ## Status
 
-Proposed.
+Implemented and released. Issues #33 and #34 are closed, and bed-reader 1.3.0
+ships Python 3.15 and Windows ARM64 wheels. Consider deleting this spec.
 
 This specification covers the work tracked by:
 

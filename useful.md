@@ -277,7 +277,7 @@ Rust dependency smoke test:
 
 ```bash
 # In a small outside Rust project, such as InstallTestRust:
-cargo add bed-reader@1.3.0
+cargo add bed-reader@1.3.0 ndarray@0.16
 cargo run
 ```
 
