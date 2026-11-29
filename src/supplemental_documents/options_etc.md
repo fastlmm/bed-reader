@@ -98,7 +98,7 @@ println!("{:?}", bed.iid()?); // Outputs ndarray ["sample1", "sample2", "sample3
 
 ## `ReadOptions`
 
-When reading read genotype data, use [`ReadOptions::builder`](../struct.ReadOptions.html#method.builder) to specify:
+When reading genotype data, use [`ReadOptions::builder`](../struct.ReadOptions.html#method.builder) to specify:
 
 * a desired numeric type,
 * which individuals (samples) to read,

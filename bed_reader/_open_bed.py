@@ -12,6 +12,8 @@ from urllib.parse import urlparse
 
 import numpy as np
 
+from bed_reader._dtype import array_dtype
+
 if TYPE_CHECKING:
     from scipy import sparse
 else:
@@ -147,8 +149,8 @@ class open_bed:
         True (default) to count the number of A1 alleles (the PLINK standard).
         False to count the number of A2 alleles.
     num_threads: None or int, optional
-        The number of threads with which to read data. Defaults to all available
-        processors.
+        The maximum number of threads with which to read data; small reads use
+        fewer. Defaults to all available processors.
         Can also be set with these environment variables (listed in priority order):
         'PST_NUM_THREADS', 'NUM_THREADS', 'MKL_NUM_THREADS'.
     skip_format_check: bool, optional
@@ -161,7 +163,7 @@ class open_bed:
         Path to the file containing information about each SNP (variant).
         Defaults to replacing the .bed file’s suffix with .bim.
     cloud_options: dict, optional
-        A dictionary of options for reading from cloud storage. The default is an empty.
+        A dictionary of options for reading from cloud storage. The default is empty.
     max_concurrent_requests: None or int, optional
         The maximum number of concurrent requests to make to the cloud storage service.
         Defaults to 10.
@@ -358,7 +360,7 @@ class open_bed:
     def read(
         self,
         index: Optional[Any] = None,
-        dtype: Optional[Union[type, str]] = "float32",
+        dtype: Optional[Union[type, str]] = None,
         order: Optional[str] = "F",
         force_python_only: Optional[bool] = False,
         num_threads=None,
@@ -378,8 +380,10 @@ class open_bed:
             second indexes
             the SNPs. If it is not a tuple and not None, it indexes SNPs.)
 
-        dtype: {'float32' (default), 'float64', 'int8'}, optional
-            The desired data-type for the returned array.
+        dtype: {None, 'float32', 'float64', 'int8'}, optional
+            The desired data-type for the returned array. Omitted or None uses
+            ARRAY_DTYPE when set, otherwise float32. Explicit dtypes override
+            the environment.
         order : {'F','C'}, optional
             The desired memory layout for the returned array.
             Defaults to ``F`` (Fortran order, which is SNP-major).
@@ -388,8 +392,8 @@ class open_bed:
             pure Python code.
 
         num_threads: None or int, optional
-            The number of threads with which to read data. Defaults to all available
-            processors.
+            The maximum number of threads with which to read data; small reads use
+            fewer. Defaults to all available processors.
             Can also be set with :class:`open_bed` or these
             environment variables (listed in priority order):
             'PST_NUM_THREADS', 'NUM_THREADS', 'MKL_NUM_THREADS'.
@@ -481,7 +485,7 @@ class open_bed:
         """
         iid_index_or_slice_etc, sid_index_or_slice_etc = self._split_index(index)
 
-        dtype = np.dtype(dtype)
+        dtype = array_dtype(dtype, default="float32")
         if order not in {"F", "C"}:
             msg = f"order '{order}' not known, only 'F', 'C'"
             raise ValueError(msg)
@@ -1452,7 +1456,7 @@ class open_bed:
     def read_sparse(
         self,
         index: Optional[Any] = None,
-        dtype: Optional[Union[type, str]] = "float32",
+        dtype: Optional[Union[type, str]] = None,
         batch_size: Optional[int] = None,
         format: Optional[str] = "csc",
         num_threads=None,
@@ -1480,8 +1484,10 @@ class open_bed:
             second indexes
             the SNPs. If it is not a tuple and not None, it indexes SNPs.)
 
-        dtype: {'float32' (default), 'float64', 'int8'}, optional
-            The desired data-type for the returned array.
+        dtype: {None, 'float32', 'float64', 'int8'}, optional
+            The desired data-type for the returned array. Omitted or None uses
+            ARRAY_DTYPE when set, otherwise float32. Explicit dtypes override
+            the environment.
         batch_size: None or int, optional
             Number of dense columns or rows to read at a time, internally.
             Defaults to round(sqrt(total-number-of-columns-or-rows-to-read)).
@@ -1489,8 +1495,8 @@ class open_bed:
             The desired format of the sparse matrix.
             Defaults to ``csc`` (Compressed Sparse Column, which is SNP-major).
         num_threads: None or int, optional
-            The number of threads with which to read data. Defaults to all available
-            processors.
+            The maximum number of threads with which to read data; small reads use
+            fewer. Defaults to all available processors.
             Can also be set with :class:`open_bed` or these
             environment variables (listed in priority order):
             'PST_NUM_THREADS', 'NUM_THREADS', 'MKL_NUM_THREADS'.
@@ -1592,7 +1598,7 @@ class open_bed:
             )
         iid_index_or_slice_etc, sid_index_or_slice_etc = self._split_index(index)
 
-        dtype = np.dtype(dtype)
+        dtype = array_dtype(dtype, default="float32")
 
         # Similar code in read().
         # Later happy with _iid_range and _sid_range or could it be done with

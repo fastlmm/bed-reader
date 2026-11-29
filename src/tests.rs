@@ -2,6 +2,13 @@
 
 #![cfg(test)]
 
+use crate::Bed;
+use crate::Dist;
+use crate::Index;
+use crate::Metadata;
+use crate::ReadOptions;
+use crate::SliceInfo1;
+use crate::WriteOptions;
 use crate::allclose;
 use crate::assert_eq_nan;
 use crate::assert_error_variant;
@@ -10,29 +17,21 @@ use crate::file_aat_piece;
 use crate::file_ata_piece;
 use crate::file_b_less_aatbx;
 use crate::read_into_f64;
+use crate::resolve_index;
 use crate::sample_bed_file;
 use crate::sample_file;
 use crate::sample_files;
 use crate::try_div_4;
-use crate::Bed;
-use crate::Dist;
-use crate::Index;
-use crate::Metadata;
-use crate::ReadOptions;
-use crate::SliceInfo1;
-use crate::WriteOptions;
+use crate::{BedError, BedErrorPlus, internal_read_no_alloc, read_no_alloc, sid_per_chunk};
 use crate::{impute_and_zero_mean_snps, matrix_subset_no_alloc};
-use crate::{internal_read_no_alloc, read_no_alloc, BedError, BedErrorPlus};
 use anyinput::anyinput;
 use nd::s;
 use ndarray as nd;
 use ndarray::Order;
 use ndarray::ShapeBuilder;
 use ndarray_npy::read_npy;
-use num_traits::abs;
-use std::f32;
-use std::f64;
-use std::io::BufReader;
+use num_traits::{Float, abs};
+use std::fmt::Debug;
 use std::ops::Range;
 use std::ops::RangeInclusive;
 use std::path::Path;
@@ -76,8 +75,8 @@ fn reference_val_i8(is_a1_counted: bool) -> nd::Array2<i8> {
 fn read_test() {
     let file = sample_bed_file("plink_sim_10s_100v_10pmiss.bed").unwrap();
     let mut bed = Bed::new(file).unwrap();
-    assert!(bed.iid_count().unwrap() == 10);
-    assert!(bed.sid_count().unwrap() == 100);
+    assert_eq!(bed.iid_count().unwrap(), 10);
+    assert_eq!(bed.sid_count().unwrap(), 100);
     let val: nd::Array2<i8> = bed.read().unwrap();
     let val_f64 = val.mapv(|elem| elem as f64);
     let mean_ = val_f64.mean().unwrap();
@@ -210,15 +209,17 @@ fn index() {
     assert_error_variant!(result4, BedErrorPlus::BedError(BedError::SidIndexTooBig(_)));
 
     let mut ignore_val = nd::Array2::zeros((1, 1));
-    let buf_reader = BufReader::new(std::fs::File::open(&bed_fam[0]).unwrap());
+    let file = std::fs::File::open(&bed_fam[0]).unwrap();
     let result5 = internal_read_no_alloc(
-        buf_reader,
+        &file,
         "ignore",
         usize::MAX,
         usize::MAX,
         true,
         &[isize::MAX - 1],
         &[isize::MAX - 1],
+        BedError::IidIndexTooBig,
+        BedError::SidIndexTooBig,
         f64::NAN,
         &mut ignore_val.view_mut(),
     );
@@ -443,6 +444,87 @@ fn standardize_unit() {
     }
 }
 
+// A constant fractional SNP must standardize to exactly zero and train an infinite standard
+// deviation, even though its rounded mean leaves `E[x*x] - E[x]**2` a tiny positive value.
+// F order exercises the column-wise standardizer; C order, the row-wise one.
+fn check_constant_fractional_snp<
+    T: Default
+        + Copy
+        + Debug
+        + Sync
+        + Send
+        + Float
+        + num_traits::ToPrimitive
+        + num_traits::FromPrimitive,
+>(
+    constant: T,
+) {
+    const IID_COUNT: usize = 1_001; // 1,000 observed values plus one missing
+    const MISSING_IID_INDEX: usize = 500;
+    let dist_list = [Dist::Unit, Dist::Beta { a: 1.0, b: 25.0 }];
+    for dist in &dist_list {
+        for is_f in [true, false] {
+            // Column 0 is the constant SNP (with one missing value); column 1 varies.
+            let shape = ShapeBuilder::set_f((IID_COUNT, 2), is_f);
+            let mut val = nd::Array2::<T>::from_shape_fn(shape, |(iid_index, sid_index)| {
+                if sid_index == 0 {
+                    if iid_index == MISSING_IID_INDEX {
+                        T::nan()
+                    } else {
+                        constant
+                    }
+                } else {
+                    T::from_usize(iid_index % 3).unwrap() * constant
+                }
+            });
+            let mut stats = nd::Array2::<T>::zeros((2, 2));
+            impute_and_zero_mean_snps(
+                &mut val.view_mut(),
+                dist,
+                true,
+                false,
+                &mut stats.view_mut(),
+            )
+            .unwrap();
+            assert!(
+                val.column(0).iter().all(|value| *value == T::zero()),
+                "constant SNP must standardize to exactly zero (is_f={is_f})"
+            );
+            assert!(stats[(0, 1)].is_infinite() && stats[(0, 1)] > T::zero());
+            assert!(val.column(1).iter().any(|value| *value != T::zero()));
+            assert!(stats[(1, 1)].is_finite());
+
+            // Applying the trained statistics to new values of the SNP gives zero, too.
+            let mut new_val = nd::Array2::<T>::from_shape_fn(shape, |(iid_index, _)| {
+                T::from_usize(iid_index % 5).unwrap() * constant
+            });
+            impute_and_zero_mean_snps(
+                &mut new_val.view_mut(),
+                dist,
+                true,
+                true,
+                &mut stats.view_mut(),
+            )
+            .unwrap();
+            assert!(
+                new_val.column(0).iter().all(|value| *value == T::zero()),
+                "trained constant SNP must standardize new values to zero (is_f={is_f})"
+            );
+            assert!(new_val.column(1).iter().any(|value| *value != T::zero()));
+        }
+    }
+}
+
+#[test]
+fn standardize_constant_fractional_snp_f64() {
+    check_constant_fractional_snp(0.1f64);
+}
+
+#[test]
+fn standardize_constant_fractional_snp_f32() {
+    check_constant_fractional_snp(1.7f32);
+}
+
 #[test]
 fn div_4() {
     assert_error_variant!(
@@ -584,14 +666,14 @@ fn zeros() -> Result<(), Box<BedErrorPlus>> {
         .f64()
         .read(&mut bed)
         .unwrap();
-    assert!(out_val10.dim() == (iid_count, 0));
+    assert_eq!(out_val10.dim(), (iid_count, 0));
 
     let out_val01 = ReadOptions::builder()
         .iid_index([0; 0])
         .f64()
         .read(&mut bed)
         .unwrap();
-    assert!(out_val01.dim() == (0, sid_count));
+    assert_eq!(out_val01.dim(), (0, sid_count));
 
     let out_val00 = ReadOptions::builder()
         .iid_index([0; 0])
@@ -599,7 +681,7 @@ fn zeros() -> Result<(), Box<BedErrorPlus>> {
         .f64()
         .read(&mut bed)
         .unwrap();
-    assert!(out_val00.dim() == (0, 0));
+    assert_eq!(out_val00.dim(), (0, 0));
 
     // Test subset on zero length indexes
 
@@ -635,17 +717,17 @@ fn zeros() -> Result<(), Box<BedErrorPlus>> {
 
     Bed::write(&out_val01, &path).unwrap();
     let in_val01 = Bed::new(&path).unwrap().read::<f64>().unwrap();
-    assert!(in_val01.dim() == (0, sid_count));
+    assert_eq!(in_val01.dim(), (0, sid_count));
     assert!(allclose(&in_val01.view(), &out_val01.view(), 1e-08, true));
 
     Bed::write(&out_val10, &path).unwrap();
     let in_val10 = Bed::new(&path).unwrap().read::<f64>().unwrap();
-    assert!(in_val10.dim() == (iid_count, 0));
+    assert_eq!(in_val10.dim(), (iid_count, 0));
     assert!(allclose(&in_val10.view(), &out_val10.view(), 1e-08, true));
 
     Bed::write(&out_val00, &path).unwrap();
     let in_val00 = Bed::new(&path).unwrap().read::<f64>().unwrap();
-    assert!(in_val00.dim() == (0, 0));
+    assert_eq!(in_val00.dim(), (0, 0));
     assert!(allclose(&in_val00.view(), &out_val00.view(), 1e-08, true));
 
     Ok(())
@@ -831,9 +913,9 @@ fn test_allclose() -> Result<(), Box<BedErrorPlus>> {
 }
 
 fn expected_len(index: &Index, count: usize, len: usize) -> Result<(), Box<BedErrorPlus>> {
-    assert!(index.to_vec(count)?.len() == len);
-    assert!(index.len(count)? == len);
-    assert!(index.is_empty(count)? == (len == 0));
+    assert_eq!(index.to_vec(count)?.len(), len);
+    assert_eq!(index.len(count)?, len);
+    assert_eq!(index.is_empty(count)?, (len == 0));
 
     Ok(())
 }
@@ -1138,4 +1220,55 @@ fn zero_length_encode1() -> Result<(), Box<BedErrorPlus>> {
     encode1(&val.view(), &mut buffer, true, -127)?;
     assert_eq!(buffer, vec![0u8; 0]); // zero length
     Ok(())
+}
+
+#[test]
+fn resolve_index_matches_python_indexing() {
+    use crate::BedError;
+    let resolve = |index| resolve_index(index, 3, BedError::SidIndexTooBig);
+    assert_eq!(resolve(0).ok(), Some(0));
+    assert_eq!(resolve(2).ok(), Some(2));
+    assert_eq!(resolve(-1).ok(), Some(2));
+    assert_eq!(resolve(-3).ok(), Some(0));
+    for index in [3, -4, isize::MAX, isize::MIN] {
+        assert!(matches!(resolve(index), Err(BedError::SidIndexTooBig(bad)) if bad == index));
+    }
+    // Exact at the extremes, with no casts: every isize resolves against the largest count.
+    assert_eq!(
+        resolve_index(isize::MAX, usize::MAX, BedError::IidIndexTooBig).ok(),
+        Some(isize::MAX.unsigned_abs())
+    );
+    assert_eq!(
+        resolve_index(isize::MIN, usize::MAX, BedError::IidIndexTooBig).ok(),
+        Some(usize::MAX - isize::MIN.unsigned_abs())
+    );
+    assert!(matches!(
+        resolve_index(0, 0, BedError::IidIndexTooBig),
+        Err(BedError::IidIndexTooBig(0))
+    ));
+    assert!(matches!(
+        resolve_index(-1, 0, BedError::IidIndexTooBig),
+        Err(BedError::IidIndexTooBig(-1))
+    ));
+}
+
+#[test]
+fn sid_per_chunk_balances_work() {
+    let threads = 8;
+    // Repeated iids: 1 input byte per SNP but 100,000 decoded values, so the work still splits
+    // across all threads rather than landing in one task.
+    let chunk = sid_per_chunk(10_000, 1, 100_000, threads);
+    assert!(10_000_usize.div_ceil(chunk) >= 4 * threads);
+    // A whole-record read: the decoded values match the bytes read, so the bytes set the floor.
+    // 500 iids is 125 bytes per SNP, and 64 KiB needs 525 SNPs.
+    assert_eq!(sid_per_chunk(10_000, 125, 500, threads), 525);
+    // Many small SNPs split about four ways per thread.
+    assert_eq!(
+        sid_per_chunk(100_000, 100, 400, threads),
+        100_000_usize.div_ceil(32)
+    );
+    // Large SNP records hit the 1 MiB buffer limit first: 1 MiB / 3,732 bytes is 280 SNPs.
+    assert_eq!(sid_per_chunk(100_000, 3_732, 14_925, threads), 280);
+    // A SNP record larger than the 1 MiB buffer limit gets a task of its own.
+    assert_eq!(sid_per_chunk(10, 2 << 20, 8 << 20, threads), 1);
 }

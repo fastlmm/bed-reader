@@ -1450,6 +1450,50 @@ def test_stream_modes2(shared_datadir, tmp_path) -> None:
                     assert np.allclose(val, val3, equal_nan=True)
 
 
+@pytest.mark.parametrize("name", ["small.bed", "smallmode0.bed"])
+@pytest.mark.parametrize("axis", ["individual", "SNP"])
+@pytest.mark.parametrize("negative", [False, True])
+def test_native_index_errors_name_the_callers_axis(shared_datadir, name, axis, negative):
+    from bed_reader import bed_reader as native
+
+    path = shared_datadir / name
+    with open_bed(path) as bed:
+        count = bed.iid_count if axis == "individual" else bed.sid_count
+        bad = -count - 1 if negative else count
+        rows = np.array([bad if axis == "individual" else 0], dtype=np.intp)
+        columns = np.array([bad if axis == "SNP" else 0], dtype=np.intp)
+        values = np.empty((1, 1), dtype=np.float32, order="F")
+        with pytest.raises(IndexError, match=f"Index to {axis} "):
+            native.read_f32(str(path), {}, bed.iid_count, bed.sid_count,
+                            True, rows, columns, values, 1)
+
+
+def _read_in_child(path, num_threads):
+    with open_bed(path) as bed:
+        bed.read(num_threads=num_threads)
+
+
+@pytest.mark.skipif(platform.system() == "Windows", reason="fork() is POSIX-only")
+def test_read_after_fork(shared_datadir):
+    # A fork()ed child inherits the parent's memory but not its threads. If a read left a
+    # thread pool (or a lock guarding one) behind, the child could block forever using it.
+    import multiprocessing
+
+    path = shared_datadir / "small.bed"
+    with open_bed(path) as bed:
+        bed.read(num_threads=4)
+    process = multiprocessing.get_context("fork").Process(
+        target=_read_in_child, args=(path, 4),
+    )
+    process.start()
+    process.join(15)
+    if process.is_alive():
+        process.kill()
+        process.join()
+        pytest.fail("read in a fork()ed child did not finish within 15 s")
+    assert process.exitcode == 0
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
 

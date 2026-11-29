@@ -1,4 +1,5 @@
 #![warn(missing_docs)]
+#![warn(missing_debug_implementations)]
 #![warn(clippy::pedantic)]
 #![allow(
     clippy::missing_panics_doc, // LATER: add panics docs
@@ -55,6 +56,10 @@
 //! specify a desired numeric type,
 //! which individuals (samples) to read, which SNPs (variants) to read, etc.
 //!
+//! End the options with `read` or `read_cloud` (or `read_and_fill` or `read_and_fill_cloud`
+//! to fill a preallocated array), or use `build` and pass the result to `read_with_options`
+//! on `Bed` or `BedCloud`.
+//!
 //! | Option | Description |
 //! | -------- | ----------- |
 //! | [`i8`](struct.ReadOptionsBuilder.html#method.i8) | Read values as i8 |
@@ -69,11 +74,11 @@
 //! | [`count_a1`](struct.ReadOptionsBuilder.html#method.count_a1) | Count the number allele 1 (default) |
 //! | [`count_a2`](struct.ReadOptionsBuilder.html#method.count_a2) | Count the number allele 2 |
 //! | [`is_a1_counted`](struct.ReadOptionsBuilder.html#method.is_a1_counted) | Is allele 1 counted? (defaults to true) |
-//! | [`num_threads`](struct.ReadOptionsBuilder.html#method.num_threads) | Number of threads to use (defaults to all processors) |
+//! | [`num_threads`](struct.ReadOptionsBuilder.html#method.num_threads) | Maximum number of threads to use; small reads use fewer (defaults to all processors) |
 //! | [`max_concurrent_requests`](struct.ReadOptionsBuilder.html#method.max_concurrent_requests) | Maximum number of concurrent async requests (defaults to 10) -- Used by [`BedCloud`](struct.BedCloud.html). |
 //! | [`max_chunk_bytes`](struct.ReadOptionsBuilder.html#method.max_chunk_bytes) | Maximum chunk size of async requests (defaults to `8_000_000` bytes) -- Used by [`BedCloud`](struct.BedCloud.html). |
 //!
-//! ### [`Index`](enum.Index.html) Expressions
+//! ### [`Index`] Expressions
 //!
 //! Select which individuals (samples) and SNPs (variants) to read by using these
 //! [`iid_index`](struct.ReadOptionsBuilder.html#method.iid_index) and/or
@@ -114,19 +119,23 @@
 mod python_module;
 mod tests;
 use anyinput::anyinput;
-pub use bed_cloud::{sample_bed_url, sample_url, sample_urls, BedCloud, BedCloudBuilder};
+pub use bed_cloud::{BedCloud, BedCloudBuilder, sample_bed_url, sample_url, sample_urls};
 use byteorder::{LittleEndian, ReadBytesExt};
 pub use cloud_file::{CloudFile, CloudFileError};
 use core::fmt::Debug;
 use derive_builder::Builder;
-use dpc_pariter::{scope, IteratorExt};
+use dpc_pariter::{IteratorExt, scope};
 use fetch_data::FetchData;
 use futures_util::StreamExt;
 use nd::ShapeBuilder;
 use ndarray as nd;
-use num_traits::{abs, Float, FromPrimitive, Signed, ToPrimitive};
-use rayon::iter::{IntoParallelRefIterator, IntoParallelRefMutIterator, ParallelIterator};
-use rayon::{iter::ParallelBridge, ThreadPoolBuildError};
+use num_traits::{Float, FromPrimitive, Signed, ToPrimitive, abs};
+use rayon::iter::{
+    IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator,
+    IntoParallelRefMutIterator, ParallelIterator,
+};
+use rayon::slice::ParallelSlice;
+use rayon::{ThreadPoolBuildError, iter::ParallelBridge};
 use statrs::distribution::{Beta, Continuous};
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -143,7 +152,7 @@ use std::str::Utf8Error;
 use std::{
     env,
     fs::File,
-    io::{BufRead, BufReader, BufWriter},
+    io::{self, BufRead, BufReader, BufWriter},
     ops::RangeFull,
     path::{Path, PathBuf},
 };
@@ -206,9 +215,7 @@ pub enum BedError {
     IllFormed(String),
 
     #[allow(missing_docs)]
-    #[error(
-        "Ill-formed BED file. BED file header is incorrect. Expected mode to be 0 or 1. '{0}'"
-    )]
+    #[error("Ill-formed BED file. BED file header is incorrect. Expected mode to be 0 or 1. '{0}'")]
     BadMode(String),
 
     #[allow(missing_docs)]
@@ -236,7 +243,9 @@ pub enum BedError {
     SidIndexTooBig(isize),
 
     #[allow(missing_docs)]
-    #[error("Length of iid_index ({0}) and sid_index ({1}) must match dimensions of output array ({2},{3}).")]
+    #[error(
+        "Length of iid_index ({0}) and sid_index ({1}) must match dimensions of output array ({2},{3})."
+    )]
     IndexMismatch(usize, usize, usize, usize),
 
     #[allow(missing_docs)]
@@ -244,7 +253,9 @@ pub enum BedError {
     IndexesTooBigForFiles(usize, usize),
 
     #[allow(missing_docs)]
-    #[error("Subset: length of iid_index ({0}) and sid_index ({1}) must match dimensions of output array ({2},{3}).")]
+    #[error(
+        "Subset: length of iid_index ({0}) and sid_index ({1}) must match dimensions of output array ({2},{3})."
+    )]
     SubsetMismatch(usize, usize, usize, usize),
 
     #[allow(missing_docs)]
@@ -344,7 +355,9 @@ pub enum BedError {
     EncodingContiguous(),
 
     #[allow(missing_docs)]
-    #[error("Encoding destination buffer have length {0}, (in_vector.len() - 1) // 4 + 1, but it has length {1}.")]
+    #[error(
+        "Encoding destination buffer have length {0}, (in_vector.len() - 1) // 4 + 1, but it has length {1}."
+    )]
     EncodingLength(usize, usize),
 }
 
@@ -360,6 +373,14 @@ impl<T> BedVal for T where
 {
 }
 
+/// Builds a new thread pool for one call. As with `rayon::ThreadPoolBuilder`, 0 means all
+/// logical CPUs, unless `RAYON_NUM_THREADS` is set.
+///
+/// Pools are deliberately not cached, though building one costs up to several milliseconds
+/// (about 4.5 ms for 32 threads). A pool that outlives the call is unsafe across `fork()` (for
+/// example, Python `multiprocessing` with the fork start method): the child inherits the pool,
+/// and any lock guarding a cache, but not the worker threads, so it can block forever. Rayon's
+/// global pool has the same problem, and `RAYON_NUM_THREADS` or a host application can resize it.
 fn create_pool(num_threads: usize) -> Result<rayon::ThreadPool, Box<BedErrorPlus>> {
     match rayon::ThreadPoolBuilder::new()
         .num_threads(num_threads)
@@ -385,31 +406,37 @@ fn read_no_alloc<TVal: BedVal>(
 ) -> Result<(), Box<BedErrorPlus>> {
     create_pool(num_threads)?.install(|| {
         let (buf_reader, bytes_vector) = open_and_check(path)?;
+        let file = buf_reader.into_inner();
 
         match bytes_vector[2] {
             0 => {
-                // We swap 'iid' and 'sid' and then reverse the axes.
+                // We swap 'iid' and 'sid' and then reverse the axes. The index errors swap too,
+                // so they still name the caller's axis.
                 let mut val_t = val.view_mut().reversed_axes();
                 internal_read_no_alloc(
-                    buf_reader,
+                    &file,
                     path,
                     sid_count,
                     iid_count,
                     is_a1_counted,
                     sid_index,
                     iid_index,
+                    BedError::SidIndexTooBig,
+                    BedError::IidIndexTooBig,
                     missing_value,
                     &mut val_t,
                 )
             }
             1 => internal_read_no_alloc(
-                buf_reader,
+                &file,
                 path,
                 iid_count,
                 sid_count,
                 is_a1_counted,
                 iid_index,
                 sid_index,
+                BedError::IidIndexTooBig,
+                BedError::SidIndexTooBig,
                 missing_value,
                 val,
             ),
@@ -542,13 +569,15 @@ fn try_div_4(in_iid_count: usize, in_sid_count: usize) -> Result<u64, Box<BedErr
 #[allow(clippy::too_many_arguments)]
 #[anyinput]
 fn internal_read_no_alloc<TVal: BedVal>(
-    mut buf_reader: BufReader<File>,
+    file: &File,
     path: AnyPath,
     in_iid_count: usize,
     in_sid_count: usize,
     is_a1_counted: bool,
     iid_index: &[isize],
     sid_index: &[isize],
+    iid_too_big: fn(isize) -> BedError,
+    sid_too_big: fn(isize) -> BedError,
     missing_value: TVal,
     out_val: &mut nd::ArrayViewMut2<'_, TVal>, //mutable slices additionally allow to modify elements. But slices cannot grow - they are just a view into some vector.
 ) -> Result<(), Box<BedErrorPlus>> {
@@ -556,7 +585,7 @@ fn internal_read_no_alloc<TVal: BedVal>(
 
     let in_iid_count_div4_u64 = try_div_4(in_iid_count, in_sid_count)?;
     // "as" and math is safe because of early checks
-    let file_len = buf_reader.get_ref().metadata()?.len();
+    let file_len = file.metadata()?.len();
     let file_len2 = in_iid_count_div4_u64 * (in_sid_count as u64) + CB_HEADER_U64;
     if file_len != file_len2 {
         Err(BedError::IllFormed(path_ref_to_string(path)))?;
@@ -564,52 +593,169 @@ fn internal_read_no_alloc<TVal: BedVal>(
 
     // Check and precompute for each iid_index
     let (i_div_4_less_start_array, i_mod_4_times_2_array, i_div_4_start, i_div_4_len) =
-        check_and_precompute_iid_index(in_iid_count, iid_index)?;
+        check_and_precompute_iid_index(in_iid_count, iid_index, iid_too_big)?;
 
-    // Check and compute work for each sid_index
+    // Resolve every sid_index before reading anything, in order, so the first bad index is the
+    // one reported, whatever the thread count.
+    let in_sid_i_vec = sid_index
+        .iter()
+        .map(|in_sid_i_signed| resolve_index(*in_sid_i_signed, in_sid_count, sid_too_big))
+        .collect::<Result<Vec<usize>, BedError>>()?;
+    if iid_index.is_empty() || sid_index.is_empty() {
+        return Ok(());
+    }
+
     let from_two_bits_to_value = set_up_two_bits_to_value(is_a1_counted, missing_value);
-    let lower_sid_count = -(in_sid_count as isize);
-    let upper_sid_count: isize = (in_sid_count as isize) - 1;
+    let bytes_per_sid = i_div_4_len as usize; // At least 1, because iid_index is not empty.
+    // Consecutive SNPs are adjacent on disk only when each read spans the SNP's whole record.
+    let is_whole_record = i_div_4_start == 0 && i_div_4_len == in_iid_count_div4_u64;
+    let sid_per_chunk = sid_per_chunk(
+        in_sid_i_vec.len(),
+        bytes_per_sid,
+        iid_index.len(),
+        rayon::current_num_threads(),
+    );
+
     // See https://morestina.net/blog/1432/parallel-stream-processing-with-rayon
     // Possible optimization: We could read snp in their input order instead of their output order
-    sid_index
-        .iter()
-        .map(|in_sid_i_signed| {
-            // Turn signed sid_index into unsigned sid_index (or error)
-            let in_sid_i = if (0..=upper_sid_count).contains(in_sid_i_signed) {
-                *in_sid_i_signed as u64
-            } else if (lower_sid_count..=-1).contains(in_sid_i_signed) {
-                (in_sid_count - ((-in_sid_i_signed) as usize)) as u64
+    // Each task fills a contiguous run of output columns. It reads with positional I/O, so tasks
+    // share one `File` without a shared cursor, and it reuses one buffer for the whole run.
+    out_val
+        .axis_chunks_iter_mut(nd::Axis(1), sid_per_chunk)
+        .into_par_iter()
+        .zip(in_sid_i_vec.par_chunks(sid_per_chunk))
+        .try_for_each(|(mut out_chunk, in_sid_i_chunk)| {
+            let buffer_sid_count = if is_whole_record {
+                in_sid_i_chunk.len()
             } else {
-                Err(BedError::SidIndexTooBig(*in_sid_i_signed))?
+                1
             };
-
-            // Read the iid info for one snp from the disk
-            let mut bytes_vector: Vec<u8> = vec![0; i_div_4_len as usize];
-            let pos: u64 = in_sid_i * in_iid_count_div4_u64 + i_div_4_start + CB_HEADER_U64; // "as" and math is safe because of early checks
-            buf_reader.seek(SeekFrom::Start(pos))?;
-            buf_reader.read_exact(&mut bytes_vector)?;
-            Ok::<_, Box<BedErrorPlus>>(bytes_vector)
-        })
-        // Zip in the column of the output array
-        .zip(out_val.axis_iter_mut(nd::Axis(1)))
-        // In parallel, decompress the iid info and put it in its column
-        .par_bridge() // This seems faster that parallel zip
-        .try_for_each(|(bytes_vector_result, mut col)| match bytes_vector_result {
-            Err(e) => Err(e),
-            Ok(bytes_vector) => {
-                for out_iid_i in 0..iid_index.len() {
-                    let i_div_4_less_start = i_div_4_less_start_array[out_iid_i];
-                    let i_mod_4_times_2 = i_mod_4_times_2_array[out_iid_i];
-                    let genotype_byte: u8 =
-                        (bytes_vector[i_div_4_less_start] >> i_mod_4_times_2) & 0x03;
-                    col[out_iid_i] = from_two_bits_to_value[genotype_byte as usize];
+            let mut buffer = vec![0u8; buffer_sid_count * bytes_per_sid];
+            // One column iterator for the whole chunk, advanced run by run. (Restarting it with
+            // `skip(start)` for each run would cost time quadratic in the chunk's width.)
+            let mut out_cols = out_chunk.axis_iter_mut(nd::Axis(1));
+            let mut start = 0;
+            while start < in_sid_i_chunk.len() {
+                let first_in_sid_i = in_sid_i_chunk[start];
+                let run_len = if is_whole_record {
+                    // Count the SNPs that follow `first_in_sid_i` on disk, so one read gets them all.
+                    1 + in_sid_i_chunk[start + 1..]
+                        .iter()
+                        .zip(first_in_sid_i + 1..)
+                        .take_while(|(in_sid_i, expected)| **in_sid_i == *expected)
+                        .count()
+                } else {
+                    1
+                };
+                let run_bytes = &mut buffer[..run_len * bytes_per_sid];
+                // "as" and math is safe because of early checks
+                let pos: u64 =
+                    first_in_sid_i as u64 * in_iid_count_div4_u64 + i_div_4_start + CB_HEADER_U64;
+                read_exact_at(file, run_bytes, pos)?;
+                for (bytes_vector, mut col) in run_bytes
+                    .chunks_exact(bytes_per_sid)
+                    .zip(out_cols.by_ref().take(run_len))
+                {
+                    for out_iid_i in 0..iid_index.len() {
+                        let i_div_4_less_start = i_div_4_less_start_array[out_iid_i];
+                        let i_mod_4_times_2 = i_mod_4_times_2_array[out_iid_i];
+                        let genotype_byte: u8 =
+                            (bytes_vector[i_div_4_less_start] >> i_mod_4_times_2) & 0x03;
+                        col[out_iid_i] = from_two_bits_to_value[genotype_byte as usize];
+                    }
                 }
-                Ok(())
+                start += run_len;
             }
+            Ok::<_, Box<BedErrorPlus>>(())
         })?;
 
     Ok(())
+}
+
+/// Work, in input-byte equivalents, below which a chunk is not split further: smaller tasks cost
+/// more to schedule than they save.
+const MIN_CHUNK_WORK: usize = 1 << 16;
+/// Input bytes above which a chunk is split, which bounds each task's read buffer.
+const MAX_CHUNK_BYTES: usize = 1 << 20;
+
+/// Returns how many SNPs (output columns) each read task handles. It targets about four tasks per
+/// thread, for load balance, raised if needed to give each task at least `MIN_CHUNK_WORK` of work,
+/// then capped so each task reads at most `MAX_CHUNK_BYTES`, or one SNP if a single SNP is larger.
+/// The cap overrides both the target and the minimum. A small read therefore uses fewer tasks, and
+/// so fewer threads, than `num_threads`.
+///
+/// A SNP's work is the larger of the bytes it reads and the values it decodes divided by 4 (a
+/// whole-record read decodes 4 values per byte). Counting decoded values matters when `iid_index`
+/// repeats or picks a narrow span: then a few input bytes can fill a large output.
+fn sid_per_chunk(
+    sid_count: usize,
+    bytes_per_sid: usize,
+    values_per_sid: usize,
+    num_threads: usize,
+) -> usize {
+    assert!(sid_count > 0 && bytes_per_sid > 0 && values_per_sid > 0 && num_threads > 0);
+    let work_per_sid = bytes_per_sid.max(values_per_sid.div_ceil(4));
+    let for_balance = sid_count.div_ceil(4 * num_threads);
+    let floor = MIN_CHUNK_WORK.div_ceil(work_per_sid);
+    let ceiling = (MAX_CHUNK_BYTES / bytes_per_sid).max(1);
+    for_balance.max(floor).min(ceiling)
+}
+
+/// Fills `buffer` from `file`, starting at byte `offset`, without using or needing the file's
+/// cursor, so several tasks can read one `File` at once.
+#[cfg(unix)]
+fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buffer, offset)
+}
+
+/// Fills `buffer` from `file`, starting at byte `offset`, without using or needing the file's
+/// cursor, so several tasks can read one `File` at once. (`seek_read` moves the cursor as a
+/// side effect, but each call names its own offset, so concurrent calls do not interfere.)
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> io::Result<()> {
+    use io::{Error, ErrorKind};
+    use std::os::windows::fs::FileExt;
+    while !buffer.is_empty() {
+        match file.seek_read(buffer, offset) {
+            Ok(0) => {
+                return Err(Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            Ok(read_count) => {
+                buffer = &mut buffer[read_count..];
+                offset += read_count as u64;
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+compile_error!("Reading .bed files needs positional file reads, implemented for Unix and Windows.");
+
+/// Resolves one index against an axis of `count` items: `0..count` as is, and negative indexes
+/// counting from the end (`-1` is the last item), as in Python. Any other index fails with
+/// `too_big(index)`. Both local and cloud readers resolve indexes here, so they accept the
+/// same indexes and report the same errors.
+pub(crate) fn resolve_index(
+    index: isize,
+    count: usize,
+    too_big: fn(isize) -> BedError,
+) -> Result<usize, BedError> {
+    // `unsigned_abs` avoids casts, so this is exact for every `isize` and `usize`.
+    let magnitude = index.unsigned_abs();
+    if index >= 0 && magnitude < count {
+        Ok(magnitude)
+    } else if index < 0 && magnitude <= count {
+        Ok(count - magnitude)
+    } else {
+        Err(too_big(index))
+    }
 }
 
 type Array1Usize = nd::ArrayBase<nd::OwnedRepr<usize>, nd::Dim<[usize; 1]>>;
@@ -620,9 +766,8 @@ type Array1U8 = nd::ArrayBase<nd::OwnedRepr<u8>, nd::Dim<[usize; 1]>>;
 fn check_and_precompute_iid_index(
     in_iid_count: usize,
     iid_index: &[isize],
+    too_big: fn(isize) -> BedError,
 ) -> Result<(Array1Usize, Array1U8, u64, u64), Box<BedErrorPlus>> {
-    let lower_iid_count = -(in_iid_count as isize);
-    let upper_iid_count: isize = (in_iid_count as isize) - 1;
     let mut i_div_4_less_start_array = nd::Array1::<usize>::zeros(iid_index.len());
     let mut i_mod_4_times_2_array = nd::Array1::<u8>::zeros(iid_index.len());
     let mut result_list: Vec<Result<(), BedError>> = vec![Ok(()); iid_index.len()];
@@ -632,26 +777,23 @@ fn check_and_precompute_iid_index(
         result in &mut result_list
     )
     {
-        let in_iid_i = if (0..=upper_iid_count).contains(in_iid_i_signed) {
-            *result = Ok(());
-            *in_iid_i_signed as usize
-        } else if (lower_iid_count..=-1).contains(in_iid_i_signed) {
-            *result = Ok(());
-            in_iid_count - ((-in_iid_i_signed) as usize)
-        } else {
-            *result = Err(BedError::IidIndexTooBig(
-                *in_iid_i_signed,
-            ));
-            0
+        let in_iid_i = match resolve_index(*in_iid_i_signed, in_iid_count, too_big) {
+            Ok(in_iid_i) => {
+                *result = Ok(());
+                in_iid_i
+            }
+            Err(error) => {
+                // The error is reported below; 0 only keeps the precomputed arrays defined.
+                *result = Err(error);
+                0
+            }
         };
 
         *i_div_4_less_start = in_iid_i / 4 ;
         *i_mod_4_times_2 = (in_iid_i % 4 * 2) as u8;
     });
-    result_list
-        .iter()
-        .par_bridge()
-        .try_for_each(|x| (*x).clone())?;
+    // Scan serially, so the first bad index is the one reported, whatever the thread count.
+    result_list.into_iter().try_for_each(|result| result)?;
 
     let (i_div_4_start, i_div_4_len) =
         if let Some(min_value) = i_div_4_less_start_array.par_iter().min() {
@@ -1086,6 +1228,58 @@ fn find_factor<
     }
 }
 
+/// One SNP's mean and standard deviation from its count, sum, and sum of squares over observed
+/// values. Shared by the column-wise and row-wise standardizers.
+///
+/// The count and sums are accumulated in f64 for every value type. For f32 values this keeps
+/// `E[x*x] - E[x]**2` from cancelling: with f32 sums, a SNP whose values are mostly 2 (a rare
+/// variant counted by its common allele) lost up to about 3e-4 of its standard deviation. For
+/// f64 values the arithmetic is unchanged. Only the final mean and standard deviation are
+/// converted to `T`.
+///
+/// `is_constant` says the SNP's observed minimum equals its maximum. A constant SNP gets an
+/// infinite standard deviation even when `E[x*x] - E[x]**2` rounds to a tiny positive value:
+/// 0.1 repeated 1,000 times has a rounded mean, so the variance formula leaves a residue that
+/// would otherwise standardize the SNP to nonzero values and, when training, store a finite
+/// standard deviation. The mean is unchanged.
+// Same min-versus-max rule as PySnpTools' Python and CuPy standardizers.
+fn snp_mean_std<
+    T: Default + Copy + Debug + Sync + Send + Sync + Float + ToPrimitive + FromPrimitive,
+>(
+    n_observed: f64,
+    sum_s: f64,
+    sum2_s: f64,
+    is_constant: bool,
+    dist: &Dist,
+    two: T,
+) -> Result<(T, T), BedError> {
+    if n_observed < 1.0 {
+        //LATER make it work (in some form) for n of 0
+        Err(BedError::NoIndividuals)?;
+    }
+    let mean_f64 = sum_s / n_observed; //compute the mean over observed individuals for the current SNP
+    let mean2_f64 = sum2_s / n_observed; //compute the mean of the squared SNP
+    // The mean of finite T values fits in T; an infinite or NaN mean converts as itself.
+    let mean_s = T::from_f64(mean_f64).expect("an f64 mean converts to the value type");
+
+    if mean_s.is_nan()
+        || (matches!(dist, Dist::Beta { a: _, b: _ }) && ((mean_s > two) || (mean_s < T::zero())))
+    {
+        Err(BedError::IllegalSnpMean)?;
+    }
+
+    let variance = mean2_f64 - mean_f64 * mean_f64; //By the Cauchy Schwartz inequality this should always be positive
+
+    // The standard deviation never exceeds the largest observed magnitude, so it fits in T.
+    let mut std =
+        T::from_f64(variance.sqrt()).expect("an f64 standard deviation converts to the value type");
+    if is_constant || std.is_nan() || std <= T::zero() {
+        // All "SNPs" have the same value (aka SNC)
+        std = T::infinity(); //SNCs are still meaning full in QQ plots because they should be thought of as SNPs without enough data.
+    }
+    Ok((mean_s, std))
+}
+
 #[allow(dead_code)]
 fn process_sid<
     T: Default + Copy + Debug + Sync + Send + Sync + Float + ToPrimitive + FromPrimitive,
@@ -1098,40 +1292,25 @@ fn process_sid<
     two: T,
 ) -> Result<(), BedError> {
     if !use_stats {
-        let mut n_observed = T::zero();
-        let mut sum_s = T::zero(); // the sum of a SNP over all observed individuals
-        let mut sum2_s = T::zero(); // the sum of the squares of the SNP over all observed individuals
+        let mut n_observed = 0.0f64;
+        let mut sum_s = 0.0f64; // the sum of a SNP over all observed individuals
+        let mut sum2_s = 0.0f64; // the sum of the squares of the SNP over all observed individuals
+        let mut min_s = T::infinity(); // the smallest observed value of the SNP
+        let mut max_s = T::neg_infinity(); // the largest observed value of the SNP
 
         for iid_i in 0..col.len() {
             let v = col[iid_i];
             if !v.is_nan() {
-                sum_s = sum_s + v;
-                sum2_s = sum2_s + v * v;
-                n_observed = n_observed + T::one();
+                let v_f64 = v.to_f64().expect("f32 and f64 values convert to f64");
+                sum_s += v_f64;
+                sum2_s += v_f64 * v_f64;
+                n_observed += 1.0;
+                min_s = Float::min(min_s, v);
+                max_s = Float::max(max_s, v);
             }
         }
-        if n_observed < T::one() {
-            //LATER make it work (in some form) for n of 0
-            Err(BedError::NoIndividuals)?;
-        }
-        let mean_s = sum_s / n_observed; //compute the mean over observed individuals for the current SNP
-        let mean2_s: T = sum2_s / n_observed; //compute the mean of the squared SNP
-
-        if mean_s.is_nan()
-            || (matches!(dist, Dist::Beta { a: _, b: _ })
-                && ((mean_s > two) || (mean_s < T::zero())))
-        {
-            Err(BedError::IllegalSnpMean)?;
-        }
-
-        let variance: T = mean2_s - mean_s * mean_s; //By the Cauchy Schwartz inequality this should always be positive
-
-        let mut std = variance.sqrt();
-        if std.is_nan() || std <= T::zero() {
-            // All "SNPs" have the same value (aka SNC)
-            std = T::infinity(); //SNCs are still meaning full in QQ plots because they should be thought of as SNPs without enough data.
-        }
-
+        // With no observed values, min_s > max_s and snp_mean_std reports NoIndividuals.
+        let (mean_s, std) = snp_mean_std(n_observed, sum_s, sum2_s, min_s == max_s, dist, two)?;
         stats_row[0] = mean_s;
         stats_row[1] = std;
     }
@@ -1172,55 +1351,67 @@ fn process_all_iids<
 
     if !use_stats {
         // O(iid_count * sid_count)
-        // Serial that respects C-order is 3-times faster than parallel that doesn't
-        // So we parallelize the inner loop instead of the outer loop
-        let mut n_observed_array = nd::Array1::<T>::zeros(sid_count);
-        let mut sum_s_array = nd::Array1::<T>::zeros(sid_count); //the sum of a SNP over all observed individuals
-        let mut sum2_s_array = nd::Array1::<T>::zeros(sid_count); //the sum of the squares of the SNP over all observed individuals
-        for row in val.axis_iter(nd::Axis(0)) {
-            nd::par_azip!((&v in row,
-                n_observed_ptr in &mut n_observed_array,
-                sum_s_ptr in &mut sum_s_array,
-                sum2_s_ptr in &mut sum2_s_array
-            )
-                if !v.is_nan() {
-                    *n_observed_ptr = *n_observed_ptr + T::one();
-                    *sum_s_ptr = *sum_s_ptr + v;
-                    *sum2_s_ptr = *sum2_s_ptr + v * v;
+        // Each parallel task owns a run of SNPs (columns of `val`) and walks every row of it, so
+        // reads stay contiguous within each row and there is one parallel dispatch, not one per
+        // row. Each SNP still accumulates its rows in order 0, 1, 2, ..., so results do not
+        // depend on the chunking or thread count.
+        // `accumulator` has one row per SNP: observed count, sum, sum of squares, minimum, and
+        // maximum of the observed values. Keeping them in one array lets a single parallel zip
+        // pair each column chunk of `val` with its SNPs' accumulators.
+        const N_OBSERVED: usize = 0;
+        const SUM: usize = 1;
+        const SUM2: usize = 2;
+        const MIN: usize = 3;
+        const MAX: usize = 4;
+        // All five are f64 (see snp_mean_std); f32 and f64 values convert to f64 exactly, so the
+        // minimum-equals-maximum test is unchanged.
+        let mut accumulator = nd::Array2::<f64>::zeros((sid_count, 5));
+        accumulator.column_mut(MIN).fill(f64::INFINITY);
+        accumulator.column_mut(MAX).fill(f64::NEG_INFINITY);
+        // About four chunks per thread for load balance; at least one SNP per chunk.
+        let sid_chunk_size = sid_count.div_ceil(rayon::current_num_threads() * 4).max(1);
+        val.axis_chunks_iter(nd::Axis(1), sid_chunk_size)
+            .into_par_iter()
+            .zip(accumulator.axis_chunks_iter_mut(nd::Axis(0), sid_chunk_size))
+            .for_each(|(val_chunk, mut accumulator_chunk)| {
+                for row in val_chunk.axis_iter(nd::Axis(0)) {
+                    for (&v, mut snp_accumulator) in row.iter().zip(accumulator_chunk.rows_mut()) {
+                        if !v.is_nan() {
+                            let v = v.to_f64().expect("f32 and f64 values convert to f64");
+                            snp_accumulator[N_OBSERVED] += 1.0;
+                            snp_accumulator[SUM] += v;
+                            snp_accumulator[SUM2] += v * v;
+                            snp_accumulator[MIN] = snp_accumulator[MIN].min(v);
+                            snp_accumulator[MAX] = snp_accumulator[MAX].max(v);
+                        }
+                    }
                 }
-            );
-        }
+            });
 
         // O(sid_count)
+        // With no observed values, min > max and snp_mean_std reports NoIndividuals.
         let mut result_list: Vec<Result<(), BedError>> = vec![Ok(()); sid_count];
         nd::par_azip!((mut stats_row in stats.axis_iter_mut(nd::Axis(0)),
-                &n_observed in &n_observed_array,
-                &sum_s in &sum_s_array,
-                &sum2_s in &sum2_s_array,
+                snp_accumulator in accumulator.axis_iter(nd::Axis(0)),
                 result_ptr in &mut result_list)
         {
-            if n_observed < T::one() {
-                *result_ptr = Err(BedError::NoIndividuals);
-                return;
+            // Once any value is observed the minimum never exceeds the maximum, so `>=` means
+            // they are equal (the same test as the column-wise path).
+            let is_constant = snp_accumulator[MIN] >= snp_accumulator[MAX];
+            match snp_mean_std(
+                snp_accumulator[N_OBSERVED],
+                snp_accumulator[SUM],
+                snp_accumulator[SUM2],
+                is_constant,
+                dist,
+                two,
+            ) {
+                Ok((mean_s, std)) => {
+                    stats_row[0] = mean_s;
+                    stats_row[1] = std;
+                }
+                Err(error) => *result_ptr = Err(error),
             }
-            let mean_s = sum_s / n_observed; //compute the mean over observed individuals for the current SNP
-            let mean2_s: T = sum2_s / n_observed; //compute the mean of the squared SNP
-
-            if mean_s.is_nan()
-                || (matches!(dist, Dist::Beta { a:_, b:_ }) && ((mean_s > two) || (mean_s < T::zero())))
-            {
-                *result_ptr = Err(BedError::IllegalSnpMean);
-                return;
-            }
-
-            let variance: T = mean2_s - mean_s * mean_s; //By the Cauchy Schwartz inequality this should always be positive
-            let mut std = variance.sqrt();
-            if std.is_nan() || std <= T::zero() {
-                // All "SNPs" have the same value (aka SNC)
-                std = T::infinity(); //SNCs are still meaning full in QQ plots because they should be thought of as SNPs without enough data.
-            }
-            stats_row[0] = mean_s;
-            stats_row[1] = std;
         });
         // Check the result list for errors
         result_list.par_iter().try_for_each(|x| (*x).clone())?;
@@ -1279,7 +1470,7 @@ fn file_b_less_aatbx(
     let (a_sid_count, b_sid_count) = atb.dim();
     if log_frequency > 0 {
         println!("file_b_less_aatbx: iid_count={iid_count}, {a_sid_count}x{b_sid_count} output");
-    };
+    }
 
     // Open the file and move to the starting sid
     let mut buf_reader = BufReader::new(File::open(a_filename)?);
@@ -1427,7 +1618,7 @@ fn file_ata_piece_internal<T: Float + Send + Sync + Sync + AddAssign>(
     let (nrows, ncols) = ata_piece.dim();
     if log_frequency > 0 {
         println!("file_ata_piece: col_start={col_start}, {nrows}x{ncols} output");
-    };
+    }
 
     // Open the file and move to the starting col
     let mut buf_reader = BufReader::new(File::open(path)?);
@@ -1476,7 +1667,7 @@ fn file_ata_piece_internal<T: Float + Send + Sync + Sync + AddAssign>(
 
 #[allow(dead_code)]
 fn col_product<T: Float + AddAssign>(col_i: &[T], col_j: &[T]) -> T {
-    assert!(col_i.len() == col_j.len()); // real assert
+    assert_eq!(col_i.len(), col_j.len()); // real assert
     let mut product = T::zero();
     for row_index in 0..col_i.len() {
         product += col_i[row_index] * col_j[row_index];
@@ -1509,7 +1700,7 @@ fn file_aat_piece<T: Float + Sync + Send + Sync + AddAssign>(
 
     if log_frequency > 0 {
         println!("file_aat_piece: row_start={row_start}, {nrows}x{ncols} output");
-    };
+    }
 
     if (row_start >= row_count)
         || (row_start + nrows != row_count)
@@ -1752,7 +1943,7 @@ impl BedBuilder {
         }
     }
 
-    /// Create a [`Bed`](struct.Bed.html) from the builder.
+    /// Create a [`Bed`] from the builder.
     ///
     /// > See [`Bed::builder`](struct.Bed.html#method.builder) for more details and examples.
     pub fn build(&self) -> Result<Bed, Box<BedErrorPlus>> {
@@ -1977,7 +2168,7 @@ impl BedBuilder {
 
     /// Don't check the header of the .bed file until and unless the file is actually read.
     ///
-    /// By default, when a [`Bed`](struct.Bed.html) struct is created, the .bed
+    /// By default, when a [`Bed`] struct is created, the .bed
     /// file header is checked. This stops that early check.
     #[must_use]
     pub fn skip_early_check(mut self) -> Self {
@@ -2209,13 +2400,13 @@ impl BedBuilder {
         self
     }
 
-    /// Override the metadata in the .fam and .bim files with info merged in from a [`Metadata`](struct.Metadata.html).
+    /// Override the metadata in the .fam and .bim files with info merged in from a [`Metadata`].
     ///
     /// # Example
     ///
-    /// In the example, we create a [`Metadata`](struct.Metadata.html) with iid
-    /// and sid arrays. Next, we use [`BedBuilder`](struct.BedBuilder.html) to override the fid array
-    /// and an iid array. Then, we add the metadata to the [`BedBuilder`](struct.BedBuilder.html),
+    /// In the example, we create a [`Metadata`] with iid
+    /// and sid arrays. Next, we use [`BedBuilder`] to override the fid array
+    /// and an iid array. Then, we add the metadata to the [`BedBuilder`],
     /// overwriting iid (again) and overriding sid. Finally, we print these
     /// three arrays and chromosome. Chromosome was never overridden so
     /// it is read from the *.bim file.
@@ -2286,7 +2477,7 @@ impl Bed {
     /// # Errors
     /// By default, this method will return an error if the file is missing or its header
     /// is ill-formed. It will also return an error if the options contradict each other.
-    /// See [`BedError`](enum.BedError.html) and [`BedErrorPlus`](enum.BedErrorPlus.html)
+    /// See [`BedError`] and [`BedErrorPlus`]
     /// for all possible errors.
     ///
     /// # Examples
@@ -2382,7 +2573,7 @@ impl Bed {
     ///
     /// # Errors
     /// By default, this method will return an error if the file is missing or its header
-    /// is ill-formed. See [`BedError`](enum.BedError.html) and [`BedErrorPlus`](enum.BedErrorPlus.html)
+    /// is ill-formed. See [`BedError`] and [`BedErrorPlus`]
     /// for all possible errors.
     ///
     /// # Examples
@@ -2855,11 +3046,11 @@ impl Bed {
         Ok(self.metadata.allele_2.as_ref().unwrap()) //unwrap always works because of lazy_bim
     }
 
-    /// [`Metadata`](struct.Metadata.html) for this dataset, for example, the individual (sample) Ids.
+    /// [`Metadata`] for this dataset, for example, the individual (sample) Ids.
     ///
     /// This returns a struct with 12 fields. Each field is a ndarray.
     /// The struct will always be new, but the 12 ndarrays will be
-    /// shared with this [`Bed`](struct.Bed.html).
+    /// shared with this [`Bed`].
     ///
     /// If the needed, the metadata will be read from the .fam and/or .bim files.
     /// ```
@@ -2911,10 +3102,10 @@ impl Bed {
 
     /// Read genotype data.
     ///
-    /// > Also see [`ReadOptions::builder`](struct.ReadOptions.html#method.builder) which supports selection and options.
+    /// > Also see [`ReadOptions::builder`](struct.ReadOptions.html#method.builder), which supports selection and options.
     ///
     /// # Errors
-    /// See [`BedError`](enum.BedError.html) and [`BedErrorPlus`](enum.BedErrorPlus.html)
+    /// See [`BedError`] and [`BedErrorPlus`]
     /// for all possible errors.
     ///
     /// # Examples
@@ -2965,7 +3156,7 @@ impl Bed {
     /// are ignored. Instead, the order of the preallocated array is used.
     ///
     /// # Errors
-    /// See [`BedError`](enum.BedError.html) and [`BedErrorPlus`](enum.BedErrorPlus.html)
+    /// See [`BedError`] and [`BedErrorPlus`]
     /// for all possible errors.
     ///
     /// # Example
@@ -3032,7 +3223,7 @@ impl Bed {
     /// > Also see [`ReadOptions::builder`](struct.ReadOptions.html#method.builder).
     ///
     /// # Errors
-    /// See [`BedError`](enum.BedError.html) and [`BedErrorPlus`](enum.BedErrorPlus.html)
+    /// See [`BedError`] and [`BedErrorPlus`]
     /// for all possible errors.
     ///
     /// # Example
@@ -3071,7 +3262,7 @@ impl Bed {
     /// > Also see [`ReadOptions::builder`](struct.ReadOptions.html#method.builder).
     ///
     /// # Errors
-    /// See [`BedError`](enum.BedError.html) and [`BedErrorPlus`](enum.BedErrorPlus.html)
+    /// See [`BedError`] and [`BedErrorPlus`]
     /// for all possible errors.
     ///
     /// # Example
@@ -3106,12 +3297,13 @@ impl Bed {
 
         Ok(val)
     }
+
     /// Write genotype data with default metadata.
     ///
     /// > Also see [`WriteOptions::builder`](struct.WriteOptions.html#method.builder), which supports metadata and options.
     ///
     /// # Errors
-    /// See [`BedError`](enum.BedError.html) and [`BedErrorPlus`](enum.BedErrorPlus.html)
+    /// See [`BedError`] and [`BedErrorPlus`]
     /// for all possible errors.
     ///
     /// # Example
@@ -3316,7 +3508,7 @@ impl Hold<'_> {
     fn as_ref(&self) -> &Vec<isize> {
         match self {
             Hold::Ref(vec) => vec,
-            Hold::Copy(ref vec) => vec,
+            Hold::Copy(vec) => vec,
         }
     }
 }
@@ -3357,7 +3549,7 @@ impl Index {
     // Later Would be nice to not always allocate a new vec, maybe with Rc<[T]>?
     // Even better would be to support an iterator from Index (an enum with fields).
 
-    /// Turns an [`Index`](enum.Index.html) into a vector of usize indexes. Negative means count from end.
+    /// Turns an [`Index`] into a vector of usize indexes. Negative means count from end.
     pub fn to_vec(&self, count: usize) -> Result<Vec<isize>, Box<BedErrorPlus>> {
         let count_signed = count as isize;
         match self {
@@ -3688,7 +3880,7 @@ impl RangeNdSlice {
 }
 
 impl Index {
-    /// Returns the number of elements in an [`Index`](enum.Index.html).
+    /// Returns the number of elements in an [`Index`].
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self, count: usize) -> Result<usize, Box<BedErrorPlus>> {
         match self {
@@ -3703,7 +3895,7 @@ impl Index {
         }
     }
 
-    /// Returns true if the [`Index`](enum.Index.html) is empty.
+    /// Returns true if the [`Index`] is empty.
     pub fn is_empty(&self, count: usize) -> Result<bool, Box<BedErrorPlus>> {
         match self {
             Index::All => Ok(count == 0),
@@ -4123,7 +4315,7 @@ pub struct ReadOptions<TVal: BedVal> {
     #[builder(default = "true")]
     is_a1_counted: bool,
 
-    /// Number of threads to use (defaults to all processors)
+    /// Maximum number of threads to use; small reads use fewer (defaults to all processors).
     ///
     /// Can also be set with an environment variable.
     /// See [Environment Variables](index.html#environment-variables).
@@ -4225,7 +4417,7 @@ impl<TVal: BedVal> ReadOptions<TVal> {
     /// and SNPs (variants).
     ///
     /// # Errors
-    /// See [`BedError`](enum.BedError.html) and [`BedErrorPlus`](enum.BedErrorPlus.html)
+    /// See [`BedError`] and [`BedErrorPlus`]
     /// for all possible errors.
     ///
     /// # Examples
@@ -4444,7 +4636,7 @@ impl<TVal: BedVal> ReadOptions<TVal> {
         self.is_a1_counted
     }
 
-    /// Number of threads to be used (`None` means set with
+    /// Maximum number of threads to use; small reads use fewer (`None` means set with
     /// [Environment Variables](index.html#environment-variables) or use all processors).
     ///
     /// # Example
@@ -4469,6 +4661,8 @@ impl<TVal: BedVal> ReadOptions<TVal> {
 }
 
 impl<TVal: BedVal> ReadOptionsBuilder<TVal> {
+    /// Read genotype data into an `ndarray` array.
+    ///
     /// > See [`ReadOptions::builder`](struct.ReadOptions.html#method.builder) for details and examples.
     pub fn read(&self, bed: &mut Bed) -> Result<nd::Array2<TVal>, Box<BedErrorPlus>> {
         let read_options = self.build()?;
@@ -4481,7 +4675,7 @@ impl<TVal: BedVal> ReadOptionsBuilder<TVal> {
     /// > [`BedCloud::read_with_options`](struct.BedCloud.html#method.read_with_options).
     ///
     /// # Errors
-    /// See [`BedError`](enum.BedError.html) and [`BedErrorPlus`](enum.BedErrorPlus.html)
+    /// See [`BedError`] and [`BedErrorPlus`]
     /// for all possible errors.
     ///
     /// # Example
@@ -4521,7 +4715,7 @@ impl<TVal: BedVal> ReadOptionsBuilder<TVal> {
     /// are ignored. Instead, the order of the preallocated array is used.
     ///
     /// # Errors
-    /// See [`BedError`](enum.BedError.html) and [`BedErrorPlus`](enum.BedErrorPlus.html)
+    /// See [`BedError`] and [`BedErrorPlus`]
     /// for all possible errors.
     ///
     /// # Example
@@ -4562,7 +4756,7 @@ impl<TVal: BedVal> ReadOptionsBuilder<TVal> {
     /// are ignored. Instead, the order of the preallocated array is used.
     ///
     /// # Errors
-    /// See [`BedError`](enum.BedError.html) and [`BedErrorPlus`](enum.BedErrorPlus.html)
+    /// See [`BedError`] and [`BedErrorPlus`]
     /// for all possible errors.
     ///
     /// # Example
@@ -4606,7 +4800,7 @@ impl<TVal: BedVal> ReadOptionsBuilder<TVal> {
         self
     }
 
-    /// Order of the output array, C (default)
+    /// Order of the output array, C (Fortran order is the default).
     ///
     /// Also called "row-major order" [Wikipedia](https://en.wikipedia.org/wiki/Row-_and_column-major_order).
     ///
@@ -4678,7 +4872,7 @@ impl<TVal: BedVal> ReadOptionsBuilder<TVal> {
 }
 
 impl ReadOptionsBuilder<i8> {
-    /// Output an ndarray of i8.
+    /// Output i8 values.
     ///
     /// # Example:
     /// ```
@@ -4707,7 +4901,7 @@ impl ReadOptionsBuilder<i8> {
 }
 
 impl ReadOptionsBuilder<f32> {
-    /// Output an ndarray of f32.
+    /// Output f32 values.
     ///
     /// # Example:
     /// ```
@@ -4736,7 +4930,7 @@ impl ReadOptionsBuilder<f32> {
 }
 
 impl ReadOptionsBuilder<f64> {
-    /// Output an ndarray of f64.
+    /// Output f64 values.
     ///
     /// # Example:
     /// ```
@@ -4815,7 +5009,7 @@ where
     ///  * a non-default value that represents missing data
     ///  * whether the first allele is counted (default) or the second
     ///  * number of threads to use for writing
-    ///  * a [`Metadata`](struct.Metadata.html)
+    ///  * a [`Metadata`]
     ///
     /// # Examples
     /// In this example, all metadata is given one item at a time.
@@ -5163,11 +5357,11 @@ where
         self.metadata.allele_2.as_ref().unwrap()
     }
 
-    /// [`Metadata`](struct.Metadata.html) for this [`WriteOptions`](struct.WriteOptions.html), for example, the individual (sample) Ids.
+    /// [`Metadata`] for this [`WriteOptions`], for example, the individual (sample) Ids.
     ///
     /// This returns a struct with 12 fields. Each field is a ndarray.
     /// The struct will always be new, but the 12 ndarrays will be
-    /// shared with this [`WriteOptions`](struct.WriteOptions.html).
+    /// shared with this [`WriteOptions`].
     ///
     /// If the needed, default values will be used.
     ///
@@ -5448,9 +5642,9 @@ impl<TVal> WriteOptionsBuilder<TVal>
 where
     TVal: BedVal,
 {
-    /// Creates a new [`WriteOptions`](struct.WriteOptions.html) with the options given and then writes a .bed (and .fam and .bim) file.
+    /// Creates a new [`WriteOptions`] with the options given and then writes a .bed (and .fam and .bim) file.
     ///
-    /// See [`WriteOptions`](struct.WriteOptions.html) for details and examples.
+    /// See [`WriteOptions`] for details and examples.
     pub fn write<S: nd::Data<Elem = TVal>>(
         &mut self,
         val: &nd::ArrayBase<S, nd::Ix2>,
@@ -5466,7 +5660,7 @@ where
     ///
     /// Defaults to zeros.
     ///
-    /// > See [`WriteOptions`](struct.WriteOptions.html) for examples.
+    /// > See [`WriteOptions`] for examples.
     ///
     #[anyinput]
     #[must_use]
@@ -5480,7 +5674,7 @@ where
     ///
     /// Defaults to "iid1", "iid2", ...
     ///
-    /// > See [`WriteOptions`](struct.WriteOptions.html) for examples.
+    /// > See [`WriteOptions`] for examples.
     ///
     #[anyinput]
     #[must_use]
@@ -5494,7 +5688,7 @@ where
     ///
     /// Defaults to zeros.
     ///
-    /// > See [`WriteOptions`](struct.WriteOptions.html) for examples.
+    /// > See [`WriteOptions`] for examples.
     ///
     #[anyinput]
     #[must_use]
@@ -5508,7 +5702,7 @@ where
     ///
     /// Defaults to zeros.
     ///
-    /// > See [`WriteOptions`](struct.WriteOptions.html) for examples.
+    /// > See [`WriteOptions`] for examples.
     ///
     #[anyinput]
     #[must_use]
@@ -5533,7 +5727,7 @@ where
     ///
     /// Defaults to zeros.
     ///
-    /// > See [`WriteOptions`](struct.WriteOptions.html) for examples.
+    /// > See [`WriteOptions`] for examples.
     ///
     #[anyinput]
     #[must_use]
@@ -5558,7 +5752,7 @@ where
     ///
     /// Defaults to "sid1", "sid2", ...
     ///
-    /// > See [`WriteOptions`](struct.WriteOptions.html) for examples.
+    /// > See [`WriteOptions`] for examples.
     ///
     #[anyinput]
     #[must_use]
@@ -5582,7 +5776,7 @@ where
     ///
     /// Defaults to zeros.
     ///
-    /// > See [`WriteOptions`](struct.WriteOptions.html) for examples.
+    /// > See [`WriteOptions`] for examples.
     ///
     #[anyinput]
     #[must_use]
@@ -5596,7 +5790,7 @@ where
     ///
     /// Defaults to "A1", A1" ...
     ///
-    /// > See [`WriteOptions`](struct.WriteOptions.html) for examples.
+    /// > See [`WriteOptions`] for examples.
     ///
     #[anyinput]
     #[must_use]
@@ -5610,7 +5804,7 @@ where
     ///
     /// Defaults to "A2", A2" ...
     ///
-    /// > See [`WriteOptions`](struct.WriteOptions.html) for examples.
+    /// > See [`WriteOptions`] for examples.
     ///
     #[anyinput]
     #[must_use]
@@ -5620,9 +5814,9 @@ where
         self
     }
 
-    /// Merge metadata from a [`Metadata`](struct.Metadata.html).
+    /// Merge metadata from a [`Metadata`].
     ///
-    /// If a field is set in both [`Metadata`](struct.Metadata.html)'s,
+    /// If a field is set in both [`Metadata`]'s,
     /// it will be overridden.
     ///
     /// # Example
@@ -5846,13 +6040,13 @@ where
         self
     }
 
-    /// Creates a new [`WriteOptions`](struct.WriteOptions.html) with the options given.
+    /// Creates a new [`WriteOptions`] with the options given.
     ///
     /// > Also see [`WriteOptionsBuilder::write`](struct.WriteOptionsBuilder.html#method.write), which creates
-    /// > a [`WriteOptions`](struct.WriteOptions.html) and writes to file in one step.
+    /// > a [`WriteOptions`] and writes to file in one step.
     ///
     /// # Example
-    /// Create a new [`WriteOptions`](struct.WriteOptions.html) with some given values and some
+    /// Create a new [`WriteOptions`] with some given values and some
     /// default values. Then use it to write a .bed file.
     /// ```
     /// use ndarray as nd;
@@ -6030,7 +6224,7 @@ pub fn allclose<
     atol: T1,
     equal_nan: bool,
 ) -> bool {
-    assert!(val1.dim() == val2.dim());
+    assert_eq!(val1.dim(), val2.dim());
     // Could be run in parallel
 
     nd::Zip::from(val1)
@@ -6046,11 +6240,7 @@ pub fn allclose<
             let b_nan = *ptr_b != *ptr_b;
 
             if a_nan || b_nan {
-                if equal_nan {
-                    a_nan == b_nan
-                } else {
-                    false
-                }
+                if equal_nan { a_nan == b_nan } else { false }
             } else {
                 let c: T1 = abs(*ptr_a - T2::into(*ptr_b));
                 c <= atol
@@ -6134,7 +6324,7 @@ fn compute_field<T: Clone, F: Fn(usize) -> T>(
 }
 
 impl MetadataBuilder {
-    /// Create a [`Metadata`](struct.Metadata.html) from the builder.
+    /// Create a [`Metadata`] from the builder.
     ///
     /// > See [`Metadata::builder()`](struct.Metadata.html#method.builder)
     pub fn build(&self) -> Result<Metadata, Box<BedErrorPlus>> {
@@ -6271,14 +6461,14 @@ impl MetadataBuilder {
         self
     }
 
-    /// Merge metadata from a [`Metadata`](struct.Metadata.html).
+    /// Merge metadata from a [`Metadata`].
     ///
     /// # Example
     ///
-    /// In the example, we create a [`Metadata`](struct.Metadata.html) with iid
-    /// and sid arrays. Next, we use another [`MetadataBuilder`](struct.MetadataBuilder.html) to set an fid array
-    /// and an iid array. Then, we add the first [`Metadata`](struct.Metadata.html)
-    /// to the [`MetadataBuilder`](struct.MetadataBuilder.html),
+    /// In the example, we create a [`Metadata`] with iid
+    /// and sid arrays. Next, we use another [`MetadataBuilder`] to set an fid array
+    /// and an iid array. Then, we add the first [`Metadata`]
+    /// to the [`MetadataBuilder`],
     /// overwriting iid and setting sid. Finally, we print these
     /// three arrays and chromosome. Chromosome is `None`.
     ///```
@@ -6359,7 +6549,7 @@ impl Metadata {
         Ok((iid_count, sid_count))
     }
 
-    /// Create a [`Metadata`](struct.Metadata.html) using a builder.
+    /// Create a [`Metadata`] using a builder.
     ///
     /// # Example
     /// Create metadata.
@@ -6389,7 +6579,7 @@ impl Metadata {
         MetadataBuilder::default()
     }
 
-    /// Create an empty [`Metadata`](struct.Metadata.html).
+    /// Create an empty [`Metadata`].
     ///
     /// > See [`Metadata::builder()`](struct.Metadata.html#method.builder)
     #[must_use]
@@ -6490,11 +6680,11 @@ impl Metadata {
         option_rc_as_ref(self.allele_2.as_ref())
     }
 
-    /// Create a new [`Metadata`](struct.Metadata.html) by filling in empty fields with a .fam file.
+    /// Create a new [`Metadata`] by filling in empty fields with a .fam file.
     ///
     /// # Example
     ///
-    /// Read .fam and .bim information into a [`Metadata`](struct.Metadata.html).
+    /// Read .fam and .bim information into a [`Metadata`].
     /// Do not skip any fields.
     /// ```
     /// use ndarray as nd;
@@ -6576,12 +6766,12 @@ impl Metadata {
         Ok((clone, count))
     }
 
-    /// Create a new [`Metadata`](struct.Metadata.html) by filling in empty
+    /// Create a new [`Metadata`] by filling in empty
     /// fields with a .fam file in the cloud.
     ///
     /// # Example
     ///
-    /// Read .fam and .bim information into a [`Metadata`](struct.Metadata.html).
+    /// Read .fam and .bim information into a [`Metadata`].
     /// Do not skip any fields.
     /// ```
     /// use ndarray as nd;
@@ -6667,11 +6857,11 @@ impl Metadata {
         Ok((clone, count))
     }
 
-    /// Create a new [`Metadata`](struct.Metadata.html) by filling in empty fields with a .bim file.
+    /// Create a new [`Metadata`] by filling in empty fields with a .bim file.
     ///
     /// # Example
     ///
-    /// Read .fam and .bim information into a [`Metadata`](struct.Metadata.html).
+    /// Read .fam and .bim information into a [`Metadata`].
     /// Do not skip any fields.
     /// ```
     /// use ndarray as nd;
@@ -6758,12 +6948,12 @@ impl Metadata {
         Ok((clone, count))
     }
 
-    /// Create a new [`Metadata`](struct.Metadata.html) by filling in empty
+    /// Create a new [`Metadata`] by filling in empty
     /// fields with a .bim file in the cloud.
     ///
     /// # Example
     ///
-    /// Read .fam and .bim information into a [`Metadata`](struct.Metadata.html).
+    /// Read .fam and .bim information into a [`Metadata`].
     /// Do not skip any fields.
     /// ```
     /// use ndarray as nd;
@@ -7080,7 +7270,7 @@ impl Metadata {
         Ok(())
     }
 
-    /// Create a new [`Metadata`](struct.Metadata.html) by filling in empty fields with default values.
+    /// Create a new [`Metadata`] by filling in empty fields with default values.
     ///
     /// # Example
     /// ```
@@ -7297,7 +7487,7 @@ pub fn sample_bed_file(bed_path: AnyPath) -> Result<PathBuf, Box<BedErrorPlus>> 
     }
 
     let vec = sample_files(path_list)?;
-    assert!(vec.len() == 3);
+    assert_eq!(vec.len(), 3);
     Ok(vec[0].clone())
 }
 

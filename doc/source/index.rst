@@ -25,7 +25,7 @@ Features:
 Install
 ====================
 
-**Full version**: With all optional dependencies:
+**Sample files and sparse arrays**:
 
 .. code-block:: bash
 
@@ -201,9 +201,13 @@ Environment Variables
 By default :meth:`sample_file` puts files under the user's cache directory. Override this by setting
 the ``BED_READER_DATA_DIR`` environment variable.
 
-By default, :class:`open_bed` uses all available processors. Override this with the ``num_threads``
-parameter or by setting environment variable (listed in priority order):
-'PST_NUM_THREAD
+By default, :class:`open_bed` uses all available processors. Override this with
+``num_threads`` or these environment variables, in priority order:
+``PST_NUM_THREADS``, ``NUM_THREADS``, ``MKL_NUM_THREADS``.
+
+``ARRAY_DTYPE`` sets the default dtype (``float32`` or ``float64``) for
+:meth:`open_bed.read` and :meth:`open_bed.read_sparse`. Omitted or ``None``
+uses this setting, otherwise float32. An explicit dtype always wins.
 
 Cloud URL Examples
 ======================

@@ -1,5 +1,5 @@
 [package]
-version = "1.2.1"
+version = "1.3.0"
 name = "bed-reader"
 description = "Read and write the PLINK BED format, simply and efficiently."
 repository = "https://github.com/fastlmm/bed-reader"
@@ -9,10 +9,8 @@ authors = ["FaST-LMM Team <fastlmm-dev@python.org>"]
 license = "Apache-2.0" # toml-ignore
 keywords = ["bioinformatics", "plink", "genomics", "genotype", "snps"]
 categories = ["science"]
-edition = "2021"
+edition = "2024"
 rust-version = "1.85"
-# When refreshing Cargo.lock, retain one ndarray 0.16.1 shared with numpy.
-# psm 0.1.28 and crc-fast 1.9.0 retain compatibility with Rust 1.85.
 homepage = "https://fastlmm.github.io/"
 exclude = [
     "**/tests/data/*",
@@ -34,17 +32,16 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = ["tokio"]
 tokio = ["dep:tokio"]
-extension-module = ["pyo3/extension-module", "tokio"]
+extension-module = ["pyo3/extension-module", "dep:numpy", "tokio"]
 
 [dependencies]
 thiserror = "1.0.66"
 num-traits = "0.2.19"
-ndarray-npy = { version = "0.9.1", default-features = false }
 rayon = "1.10.0"
-numpy = "0.30.0"
+numpy = { version = "0.30.0", optional = true }
 ndarray = { version = "0.16.1", features = ["approx", "rayon"] }
 statrs = "0.17.1"
-byteorder = { version = "1.5.0", default-features = false }
+byteorder = { version = "1.5.0", default-features = false, features = ["std"] }
 dpc-pariter = "0.4.0"                                                           # //  pariter = "0.5.1"
 derive_builder = "0.20.2"
 anyinput = { version = "0.1.8", features = ["ndarray"] }
@@ -58,6 +55,7 @@ pyo3 = { version = "0.30.1", features = ["extension-module"], optional = true }
 tokio = { version = "1.42.1", features = ["full"], optional = true }
 
 [dev-dependencies]
+ndarray-npy = { version = "0.9.1", default-features = false }
 ndarray-rand = "0.15.0"
 anyhow = "1.0.92"
 rusoto_credential = "0.48.0"

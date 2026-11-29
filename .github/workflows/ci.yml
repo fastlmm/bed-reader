@@ -46,6 +46,8 @@ jobs:
         uses: dtolnay/rust-toolchain@cfcaf53ba4c621917ec7f78a66bff7a8848ddad4 # 1.85.0
         with:
           components: clippy, rustfmt, rust-src
+      - name: Check Rust formatting
+        run: cargo fmt --check
       - name: Run Clippy (strict for this pinned version of Rust)
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Set up Rust (Latest Stable)
@@ -59,8 +61,22 @@ jobs:
         run: cargo test --locked --verbose --no-default-features
       - name: Test Rust default features
         run: cargo test --locked --verbose
-  
-  
+
+  test_rust_msrv:
+    name: Test Rust MSRV (1.85)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Rust (Minimum Supported Version)
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # generic installer
+        with:
+          toolchain: 1.85.0
+      - name: Test Rust default features on the MSRV
+        run: cargo test --locked
+      - name: Test Rust no-default-features on the MSRV
+        run: cargo test --locked --no-default-features
+
   macos:
     strategy:
       fail-fast: false
@@ -113,7 +129,7 @@ jobs:
         with:
           target: ${{ matrix.target }}
           args: --release --locked --out dist ${{ env.PYTHON_VERSIONS_ARGS }}
-          manylinux: auto
+          manylinux: "2014"
 
       - name: Upload wheels
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -269,8 +285,26 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm, macos-15, macos-15-intel]
-        python-version: ["3.11", "3.15"]
+        os: [ubuntu-latest, windows-latest]
+        # Check all Python versions for changed wheels; other platforms use boundaries.
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        include:
+          - os: ubuntu-24.04-arm
+            python-version: "3.11"
+          - os: ubuntu-24.04-arm
+            python-version: "3.15"
+          - os: windows-11-arm
+            python-version: "3.11"
+          - os: windows-11-arm
+            python-version: "3.15"
+          - os: macos-15
+            python-version: "3.11"
+          - os: macos-15
+            python-version: "3.15"
+          - os: macos-15-intel
+            python-version: "3.11"
+          - os: macos-15-intel
+            python-version: "3.15"
     steps:
       - name: Checkout test sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -295,7 +329,8 @@ jobs:
       - name: Install an exact compatible wheel
         run: |
           uv venv --python ${{ matrix.python-version }} .artifact-venv
-          uv pip install --python .artifact-venv --no-index --no-deps --only-binary :all: --find-links artifact bed-reader
+          # --no-cache: commits share a version until the next bump, so uv would otherwise reuse a wheel cached by an earlier run.
+          uv pip install --python .artifact-venv --no-cache --no-index --no-deps --only-binary :all: --find-links artifact bed-reader
           uv pip install --python .artifact-venv "bed-reader[samples,sparse,dev]"
 
       - name: Test outside the source checkout
@@ -340,7 +375,8 @@ jobs:
         run: |
           uv build --wheel --python ${{ matrix.python-version }} --no-sources --out-dir sdist-wheel artifact/*.tar.gz
           uv venv --python ${{ matrix.python-version }} .artifact-venv
-          uv pip install --python .artifact-venv --no-index --no-deps --only-binary :all: --find-links sdist-wheel bed-reader
+          # --no-cache: commits share a version until the next bump, so uv would otherwise reuse a wheel cached by an earlier run.
+          uv pip install --python .artifact-venv --no-cache --no-index --no-deps --only-binary :all: --find-links sdist-wheel bed-reader
           uv pip install --python .artifact-venv "bed-reader[samples,sparse,dev]"
 
       - name: Compare complete direct and sdist-derived wheels
@@ -378,6 +414,9 @@ jobs:
       - name: Build bed-reader and install documentation dependencies
         run: uv sync --frozen --all-extras
       - name: Build documentation from clean sources
+        env:
+          # conf.py downloads the intersphinx inventories here first, with retries.
+          INTERSPHINX_CACHE: ${{ runner.temp }}/intersphinx
         run: uv run --frozen --no-sync sphinx-build -W --keep-going -E -a -d "${{ runner.temp }}/doctrees" -b html doc/source "${{ runner.temp }}/generated-docs"
 
   ci-result:
@@ -385,7 +424,7 @@ jobs:
     # when other jobs fail, so a failure can never appear as a passing skip.
     name: CI result
     if: always()
-    needs: [test_rust, macos, linux, windows, sdist, merge_artifacts, test_python, artifact-test, sdist-test, docs]
+    needs: [test_rust, test_rust_msrv, macos, linux, windows, sdist, merge_artifacts, test_python, artifact-test, sdist-test, docs]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

@@ -1,11 +1,5 @@
 #![cfg(feature = "tokio")]
 
-use bed_reader::allclose;
-use bed_reader::assert_eq_nan;
-use bed_reader::assert_error_variant;
-use bed_reader::sample_bed_file;
-use bed_reader::sample_bed_url;
-use bed_reader::sample_file;
 use bed_reader::BedCloud;
 use bed_reader::BedError;
 use bed_reader::BedErrorPlus;
@@ -13,10 +7,16 @@ use bed_reader::Metadata;
 use bed_reader::MetadataFields;
 use bed_reader::ReadOptions;
 use bed_reader::SliceInfo1;
+use bed_reader::allclose;
+use bed_reader::assert_eq_nan;
+use bed_reader::assert_error_variant;
+use bed_reader::sample_bed_file;
+use bed_reader::sample_bed_url;
+use bed_reader::sample_file;
 use bed_reader::{sample_url, sample_urls};
-use cloud_file::abs_path_to_url_string;
 use cloud_file::CloudFile;
 use cloud_file::EMPTY_OPTIONS;
+use cloud_file::abs_path_to_url_string;
 use ndarray as nd;
 use ndarray::s;
 use std::collections::HashSet;
@@ -758,7 +758,7 @@ where
         + std::slice::SliceIndex<[isize], Output = [isize]>
         + std::panic::RefUnwindSafe,
 {
-    println!("Running {:?}", &range_thing);
+    println!("Running {:?}", range_thing);
 
     let result1 = catch_unwind(|| {
         let rt = runtime::Runtime::new()?;
@@ -785,7 +785,7 @@ where
 fn rt2_cloud(
     range_thing: bed_reader::Index,
 ) -> Result<Result<nd::Array2<i8>, Box<BedErrorPlus>>, Box<BedErrorPlus>> {
-    println!("Running {:?}", &range_thing);
+    println!("Running {:?}", range_thing);
     let url = sample_bed_url("toydata.5chrom.bed")?;
 
     let result1 = catch_unwind(|| {
@@ -816,7 +816,7 @@ fn rt23_cloud(range_thing: bed_reader::Index) -> (RrArray2, RrUsize) {
 fn rt3_cloud(
     range_thing: bed_reader::Index,
 ) -> Result<Result<usize, Box<BedErrorPlus>>, Box<BedErrorPlus>> {
-    println!("Running {:?}", &range_thing);
+    println!("Running {:?}", range_thing);
     let url = sample_bed_url("toydata.5chrom.bed")?;
 
     let result1 = catch_unwind(|| {
@@ -837,7 +837,7 @@ fn rt3_cloud(
 fn nds1_cloud(
     range_thing: SliceInfo1,
 ) -> Result<Result<nd::Array2<i8>, Box<BedErrorPlus>>, Box<BedErrorPlus>> {
-    println!("Running {:?}", &range_thing);
+    println!("Running {:?}", range_thing);
     let url = sample_bed_url("toydata.5chrom.bed")?;
 
     let result1 = catch_unwind(|| {
@@ -1102,7 +1102,7 @@ async fn read_options_builder_cloud() -> Result<(), Box<BedErrorPlus>> {
         .f64()
         .read_cloud(&mut bed_cloud)
         .await?;
-    println!("{:?}", &val);
+    println!("{:?}", val);
     assert_eq_nan(&val, &nd::array![[0.0], [2.0]]);
 
     Ok(())
@@ -1737,8 +1737,8 @@ async fn cloud_metadata_bed() -> Result<(), Box<BedErrorPlus>> {
 
 #[tokio::test]
 async fn cloud_read_and_fill_with_options() -> Result<(), Box<BedErrorPlus>> {
-    use bed_reader::assert_eq_nan;
     use bed_reader::ReadOptions;
+    use bed_reader::assert_eq_nan;
     use ndarray as nd;
     // Read the SNPs indexed by 2.
     let url = "https://raw.githubusercontent.com/fastlmm/bed-sample-files/main/small.bed";
@@ -2031,12 +2031,12 @@ async fn read_index_quick_cloud() -> Result<(), Box<BedErrorPlus>> {
     let path = sample_bed_file("small.bed")?;
     let mut bed = Bed::new(path)?;
     let val0 = bed.read_with_options(&read_options)?;
-    println!("0: {:?}", &val0);
+    println!("0: {:?}", val0);
 
     let url = "https://raw.githubusercontent.com/fastlmm/bed-sample-files/main/small.bed";
     let mut bed_cloud = BedCloud::new(&url).await?;
     let val1 = bed_cloud.read_with_options(&read_options).await?;
-    println!("1: {:?}", &val1);
+    println!("1: {:?}", val1);
 
     assert_eq_nan(&val0, &val1);
 
@@ -2146,7 +2146,7 @@ fn read_me_cloud() -> Result<(), Box<BedErrorPlus>> {
 
 #[test]
 fn local_file_url_example() -> Result<(), Box<BedErrorPlus>> {
-    use bed_reader::{sample_bed_file, BedCloud, ReadOptions};
+    use bed_reader::{BedCloud, ReadOptions, sample_bed_file};
     use ndarray as nd;
     use {assert_eq_nan, bed_reader::BedErrorPlus, tokio::runtime::Runtime};
     Runtime::new().unwrap().block_on(async {
@@ -2167,7 +2167,7 @@ fn local_file_url_example() -> Result<(), Box<BedErrorPlus>> {
 
 #[test]
 fn local_file_cloud_file_example() -> Result<(), Box<BedErrorPlus>> {
-    use bed_reader::{sample_bed_file, BedCloud, ReadOptions};
+    use bed_reader::{BedCloud, ReadOptions, sample_bed_file};
     use ndarray as nd;
     use {assert_eq_nan, bed_reader::BedErrorPlus, tokio::runtime::Runtime}; // '#' needed for doctest
     Runtime::new().unwrap().block_on(async {
@@ -2260,7 +2260,7 @@ async fn s3_article() -> Result<(), Box<BedErrorPlus>> {
 #[tokio::test]
 async fn http_one() -> Result<(), Box<BedErrorPlus>> {
     // Open the bed file with a URL and any needed cloud options, then use as before.
-    let mut bed_cloud = BedCloud::new("https://raw.githubusercontent.com/fastlmm/bed-reader/rustybed/bed_reader/tests/data/some_missing.bed").await?;
+    let mut bed_cloud = BedCloud::new("https://raw.githubusercontent.com/fastlmm/bed-reader/a462625e4c44a9c0b18703501559f219bd2cd63c/bed_reader/tests/data/some_missing.bed").await?;
     println!("{:?}", bed_cloud.iid().await?.slice(s![..5]));
     println!("{:?}", bed_cloud.sid().await?.slice(s![..5]));
     println!(
@@ -2438,7 +2438,7 @@ fn http_cloud_urls_md_3() -> Result<(), Box<BedErrorPlus>> {
 
 #[tokio::test]
 async fn doc_test_cloud_1() -> Result<(), Box<BedErrorPlus>> {
-    use bed_reader::{sample_urls, BedCloud, CloudFile};
+    use bed_reader::{BedCloud, CloudFile, sample_urls};
 
     let deb_maf_mib = sample_urls(["small.deb", "small.maf", "small.mib"])?
         .iter()
@@ -2451,5 +2451,40 @@ async fn doc_test_cloud_1() -> Result<(), Box<BedErrorPlus>> {
         .await?;
     println!("{:?}", bed_cloud.iid().await?); // Outputs ndarray ["iid1", "iid2", "iid3"]
     println!("{:?}", bed_cloud.sid().await?); // Outputs ndarray ["sid1", "sid2", "sid3", "sid4"]
+    Ok(())
+}
+
+#[tokio::test]
+async fn index_errors_name_the_callers_axis_in_both_modes() -> Result<(), Box<BedErrorPlus>> {
+    // Mode 0 files store individuals as rows, so readers swap axes internally. Errors must still
+    // name the axis the caller indexed. The two files have different shapes, so indexes just out
+    // of range differ.
+    for name in ["small.bed", "smallmode0.bed"] {
+        let file_path = sample_bed_file(name)?;
+        let mut bed = bed_reader::Bed::new(&file_path)?;
+        let mut bed_cloud = BedCloud::new(&abs_path_to_url_string(&file_path)?).await?;
+        let iid_count = isize::try_from(bed.iid_count()?).unwrap();
+        let sid_count = isize::try_from(bed.sid_count()?).unwrap();
+        for bad in [iid_count, -iid_count - 1] {
+            let result = ReadOptions::builder().iid_index(bad).f32().read(&mut bed);
+            assert_error_variant!(result, BedErrorPlus::BedError(BedError::IidIndexTooBig(_)));
+            let result = ReadOptions::builder()
+                .iid_index(bad)
+                .f32()
+                .read_cloud(&mut bed_cloud)
+                .await;
+            assert_error_variant!(result, BedErrorPlus::BedError(BedError::IidIndexTooBig(_)));
+        }
+        for bad in [sid_count, -sid_count - 1] {
+            let result = ReadOptions::builder().sid_index(bad).f32().read(&mut bed);
+            assert_error_variant!(result, BedErrorPlus::BedError(BedError::SidIndexTooBig(_)));
+            let result = ReadOptions::builder()
+                .sid_index(bad)
+                .f32()
+                .read_cloud(&mut bed_cloud)
+                .await;
+            assert_error_variant!(result, BedErrorPlus::BedError(BedError::SidIndexTooBig(_)));
+        }
+    }
     Ok(())
 }
