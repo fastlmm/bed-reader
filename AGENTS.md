@@ -24,3 +24,13 @@ personal files. More specific project rules take precedence.
   maintainer as included in this release or deferred, with the reason. Re-read
   immediately before publishing, because parallel agents may have added items
   since the work began.
+
+## Release discipline
+
+When preparing a release, minimize changes to already tested and reviewed code.
+Defer optional optimizations, refactoring, and cleanup until after release
+unless explicitly approved.
+
+Independently review necessary code changes for regressions, preserve backward
+compatibility, and add tests that fail before the fix and pass afterward. The
+goal of release preparation is to reduce risk, not expand scope.
