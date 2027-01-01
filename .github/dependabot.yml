@@ -19,6 +19,18 @@ updates:
     schedule:
       interval: monthly
     open-pull-requests-limit: 1
+    # ndarray is exposed in the public Rust API and must stay on 0.16 to remain
+    # compatible with downstream callers, anyinput 0.1.8, and numpy 0.30.0 until
+    # a planned major release (bed-reader 2.0). Using update-types suppresses
+    # routine breaking version bumps (0.x minor and major) while retaining
+    # Dependabot security alerts and security updates.
+    ignore:
+      - dependency-name: "ndarray"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "ndarray-npy"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "ndarray-rand"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
     groups:
       cargo:
         patterns:

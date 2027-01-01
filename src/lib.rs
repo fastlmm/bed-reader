@@ -124,12 +124,12 @@ use byteorder::{LittleEndian, ReadBytesExt};
 pub use cloud_file::{CloudFile, CloudFileError};
 use core::fmt::Debug;
 use derive_builder::Builder;
-use dpc_pariter::{IteratorExt, scope};
 use fetch_data::FetchData;
 use futures_util::StreamExt;
 use nd::ShapeBuilder;
 use ndarray as nd;
 use num_traits::{Float, FromPrimitive, Signed, ToPrimitive, abs};
+use pariter::IteratorExt;
 use rayon::iter::{
     IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator,
     IntoParallelRefMutIterator, ParallelIterator,
@@ -905,33 +905,36 @@ where
     let heterozygous_allele = TVal::from(1);
     let homozygous_secondary_allele = TVal::from(2); // Minor Allele
 
-    scope(|scope| {
-        val.axis_iter(nd::Axis(1))
-            .parallel_map_scoped(scope, {
-                move |column| {
-                    // Convert each column into a bytes_vector
-                    let mut bytes_vector: Vec<u8> = vec![0; iid_count_div4_u64 as usize]; // inits to 0
-                    process_genomic_slice(
-                        &column,
-                        &mut bytes_vector,
-                        homozygous_primary_allele,
-                        heterozygous_allele,
-                        homozygous_secondary_allele,
-                        zero_code,
-                        two_code,
-                        use_nan,
-                        missing,
-                    )?;
-                    Ok::<_, Box<BedErrorPlus>>(bytes_vector)
-                }
-            })
-            .threads(num_threads)
-            .try_for_each(|bytes_vector| {
-                // Write the bytes vector, they must be in order.
-                writer.write_all(&bytes_vector?)?;
-                Ok(())
-            })
-    })
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        std::thread::scope(|scope| {
+            val.axis_iter(nd::Axis(1))
+                .parallel_map_scoped_custom(
+                    scope,
+                    |o| o.threads(num_threads),
+                    move |column| {
+                        // Convert each column into a bytes_vector
+                        let mut bytes_vector: Vec<u8> = vec![0; iid_count_div4_u64 as usize]; // inits to 0
+                        process_genomic_slice(
+                            &column,
+                            &mut bytes_vector,
+                            homozygous_primary_allele,
+                            heterozygous_allele,
+                            homozygous_secondary_allele,
+                            zero_code,
+                            two_code,
+                            use_nan,
+                            missing,
+                        )?;
+                        Ok::<_, Box<BedErrorPlus>>(bytes_vector)
+                    },
+                )
+                .try_for_each(|bytes_vector| {
+                    // Write the bytes vector, they must be in order.
+                    writer.write_all(&bytes_vector?)?;
+                    Ok(())
+                })
+        })
+    }))
     .map_err(|_e| BedError::PanickedThread())?
 }
 

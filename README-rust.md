@@ -27,14 +27,18 @@ Requires Rust 1.85 or later.
 **Full version**: Can read local and cloud files
 
 ```bash
-cargo add bed-reader
+cargo add bed-reader ndarray@0.16
 ```
 
 **Minimal version**: Can read local files, only
 
 ```bash
 cargo add bed-reader --no-default-features
+cargo add ndarray@0.16
 ```
+
+The examples use `ndarray` directly. bed-reader reads into ndarray 0.16 arrays,
+and a newer ndarray defines different array types, so add ndarray 0.16.
 
 Examples
 --------
