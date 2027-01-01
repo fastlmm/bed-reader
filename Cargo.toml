@@ -65,7 +65,3 @@ thousands = "0.2.0"
 
 [build-dependencies]
 pyo3-build-config = "0.30.1"
-
-# TODO0: Remove this temporary patch once cloud-file 0.3.2 is published on crates.io.
-[patch.crates-io]
-cloud-file = { git = "https://github.com/CarlKCarlK/cloud-file.git", rev = "f1deabb5953aa4b67efde0800da0f5350f715b59" }

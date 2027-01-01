@@ -9,10 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Dependencies and Maintenance
 
-* Upgrade `cloud-file` to `0.3.2` (using `object_store::parse_url_opts` directly for HTTP(S) URLs and `thiserror` 2).
+* Upgrade `cloud-file` to `0.3.2` (using `object_store::parse_url_opts` directly for HTTP(S) URLs and `thiserror` 2) and reflect its security/yanked lockfile refreshes (`pin-project-lite` 0.2.19, `serde` 1.0.230, `serde_json` 1.0.158, `url` 2.5.9, `form_urlencoded` 1.2.3, `bumpalo` 3.20.4).
 * Replace the deprecated `dpc-pariter` crate with its successor `pariter` 0.6.0 for internal parallel BED encoding.
 * Upgrade Rust dependencies (`thiserror` 2.0.21, `statrs` 0.18.0, `itertools` 0.15.0, `byteorder` 1.5.1, `bytes` 1.12.2, `tokio` 1.55.1, and dev-dependency `anyhow` 1.0.105) and refresh `Cargo.lock` while preserving MSRV 1.85 and `ndarray` 0.16 public API compatibility.
 * Upgrade `maturin` to `1.17.3`, refresh `uv.lock` (`pandas` 3.1.2, `ruff` 0.17.8), and update CI GitHub Actions (`astral-sh/setup-uv` 10.4.2, `actions/upload-pages-artifact` 5.0.1).
+* Update Rust installation instructions in `README-rust.md` to specify `ndarray@0.16` alongside `bed-reader`.
 
 ## [1.3.0] - 2026-11-28
 
