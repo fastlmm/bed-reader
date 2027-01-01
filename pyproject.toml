@@ -45,7 +45,7 @@ bug-tracker = "https://github.com/fastlmm/bed-reader/issues"
 documentation = "http://fastlmm.github.io/bed-reader"
 
 [build-system]
-requires = ["maturin==1.16.0"]
+requires = ["maturin==1.17.3"]
 build-backend = "maturin"
 
 [tool.maturin]
